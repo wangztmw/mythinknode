@@ -2,7 +2,7 @@
  * 交互式会话 TUI — 只做组件编排。
  * 文本宽度/折行/断点/限制在 text/ 与 layout/；各输出块在 render/。
  */
-import React, { useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { appendFileSync } from 'node:fs';
 import { Box, Static, Text, useCursor, useInput, usePaste } from 'ink';
 import { TuiStore, type LogItem } from './store.js';
@@ -10,6 +10,7 @@ import { colors } from './theme.js';
 import { getBreakpoint } from './layout/breakpoints.js';
 import { queueRows, computeInputGeometry, ABOVE_BLOCK_HEIGHTS } from './layout/geometry.js';
 import { hintText, inputLines, QUEUE_VISIBLE_ITEMS } from './layout/limits.js';
+import { createHoldTrigger, isRedrawShortcut, REDRAW_HOLD_MS } from './input/hold-trigger.js';
 import { useTerminalSize } from './layout/window-size.js';
 import { cursorLineColumn, wrapLines } from './text/wrap.js';
 import { contentWidth as contentWidthOf, truncateToWidth } from './text/width.js';
@@ -294,6 +295,25 @@ const HINT_RIGHT_RESERVE = 13;
 export function SessionApp({ store }: { store: TuiStore }) {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
+  // ---- `/r` 防抖重绘 ----
+  // 要求：输入 /r 后静默满 3 秒、期间无新输入，才检测并重绘。
+  // 用 setTimeout（一次性），不是 setInterval（周期轮询）——
+  // 不输入时这个计时器根本不存在，所以没有空转。
+  const holdTriggerRef = useRef<ReturnType<typeof createHoldTrigger> | null>(null);
+  if (holdTriggerRef.current === null) {
+    holdTriggerRef.current = createHoldTrigger({
+      shouldArm: isRedrawShortcut,
+      delayMs: REDRAW_HOLD_MS,
+      onFire: () => {
+        const redrawn = store.redrawIfResized();
+        store.clearLine();
+        if (!redrawn) store.append('system', '窗口尺寸未变化');
+      },
+    });
+  }
+  // 卸载时必须取消：否则组件已经没了，计时器还会 fire 一次并改 store。
+  useEffect(() => () => holdTriggerRef.current?.dispose(), []);
+
   useInput((input, key) => {
     if (input) debugInput('key', input, state.input.length);
 
@@ -357,14 +377,10 @@ export function SessionApp({ store }: { store: TuiStore }) {
         store.insert(input);
       }
 
-      // `/r` = 重绘快捷键。输入框恰好只有这两个字符时触发。
-      // 检测成本就是一次字符串比较，不需要实时轮询尺寸 —— 贵的从来是重绘不是检测。
-      // 无论尺寸变没变都清空输入：留着 `/r` 的话用户接着打字会得到 `/r你好`。
-      if (store.getSnapshot().input === '/r') {
-        const redrawn = store.redrawIfResized();
-        store.clearLine();
-        if (!redrawn) store.append('system', '窗口尺寸未变化');
-      }
+      // `/r` = 重绘快捷键，但不是「打完立刻触发」——
+      // 要求「输入 /r 后静默 3 秒无变化」才生效（防抖）。
+      // 这样打字过程中偶然路过 /r 不会误触发。
+      holdTriggerRef.current?.onInput(store.getSnapshot().input);
     }
   });
 

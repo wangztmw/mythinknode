@@ -107,8 +107,17 @@ console.log('\n=== 2. 结构不变量 ===');
   assert('Ctrl+L 在 Esc 处理之前（先重绘再谈中断）', idxCtrlL >= 0 && idxEscape > idxCtrlL,
     `ctrl+l@${idxCtrlL} escape@${idxEscape}`);
 
-  assert('/r 检测存在', /getSnapshot\(\)\.input\s*===\s*'\/r'/.test(app));
-  assert('/r 触发后清空输入', /'\/r'[\s\S]{0,300}clearLine\(\)/.test(app));
+  // `/r` 改成「静默 3 秒后才触发」的防抖，逻辑搬到了 hold-trigger.ts。
+  assert('/r 通过防抖触发器判定（不在输入回调里直接触发）',
+    /holdTriggerRef\.current\?\.onInput/.test(app),
+    '直接 redrawIfResized 的话打一个 /r 就立刻刷新，不符合「静默 3 秒」');
+  assert('/r 不再在输入回调里直接调 redrawIfResized',
+    !/getSnapshot\(\)\.input\s*===\s*'\/r'[\s\S]{0,200}redrawIfResized/.test(app));
+  assert('防抖触发器在卸载时 dispose',
+    /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*holdTriggerRef\.current\?\.dispose\(\)/.test(app),
+    '不 dispose 的话组件卸载后计时器还会 fire 一次');
+  assert('防抖用 REDRAW_HOLD_MS = 3000',
+    /REDRAW_HOLD_MS\s*=\s*3_000/.test(read('cli/tui/input/hold-trigger.ts')));
 
   const storeSrc = stripComments(read('cli/tui/store.ts'));
   assert('redrawEpoch 是 state 字段', /redrawEpoch:\s*number/.test(storeSrc));
@@ -187,6 +196,99 @@ console.log('\n=== 4. hintText 不超宽 ===');
   assert('★ SessionApp 给右侧「Ctrl+C 退出」预留了宽度',
     /HINT_RIGHT_RESERVE/.test(appSrc) && /columns\s*-\s*\(bp\.narrow\s*\?\s*0\s*:\s*HINT_RIGHT_RESERVE\)/.test(appSrc),
     '不预留的话 60 列会 48+13=61 折行');
+}
+
+// ============================================================
+// 4b. 防抖触发器：/r 静默 3 秒才生效
+// ============================================================
+console.log('\n=== 4b. /r 防抖（假计时器，不真等 3 秒）===');
+{
+  const { createHoldTrigger, isRedrawShortcut, REDRAW_HOLD_MS } =
+    await import(D + 'cli/tui/input/hold-trigger.js');
+
+  // 可控假计时器：手动决定什么时候「时间到」
+  function makeClock() {
+    let seq = 0;
+    const pending = new Map();   // handle -> fn
+    return {
+      setTimer(fn) { const h = ++seq; pending.set(h, fn); return h; },
+      clearTimer(h) { pending.delete(h); },
+      get count() { return pending.size; },
+      fireAll() { const fns = [...pending.values()]; pending.clear(); for (const f of fns) f(); },
+    };
+  }
+
+  assert('/r 被识别为快捷（isRedrawShortcut）', isRedrawShortcut('/r') === true);
+  assert('/r1 不算快捷', isRedrawShortcut('/r1') === false);
+  assert('/ 不算快捷', isRedrawShortcut('/') === false);
+  assert('REDRAW_HOLD_MS = 3000', REDRAW_HOLD_MS === 3000);
+
+  // --- 场景 1：打完 /r 静默满 3 秒 → 触发一次 ---
+  {
+    const clock = makeClock();
+    let fired = 0;
+    const h = createHoldTrigger({ shouldArm: isRedrawShortcut, onFire: () => fired++, delayMs: 3000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    h.onInput('/'); assert('输入 / 不装计时器', clock.count === 0);
+    h.onInput('/r'); assert('输入 /r 装了 1 个计时器', clock.count === 1);
+    assert('未到时间时不触发', fired === 0);
+    clock.fireAll();
+    assert('★ 静默满 3 秒后触发一次', fired === 1);
+    assert('触发后计时器消失（不是周期性）', clock.count === 0);
+  }
+
+  // --- 场景 2：连续输入会重置计时（防抖核心）---
+  {
+    const clock = makeClock();
+    let fired = 0;
+    const h = createHoldTrigger({ shouldArm: isRedrawShortcut, onFire: () => fired++, delayMs: 3000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    h.onInput('/r');
+    assert('装了一个计时器', clock.count === 1);
+    h.onInput('/r1');                    // 又打字了 → 不该再算 /r
+    assert('★ 输入变成 /r1 后取消计时器', clock.count === 0);
+    clock.fireAll();
+    assert('★ 取消后不会触发', fired === 0);
+    h.onInput('/');                      // 退格回 '/'
+    assert('回到 / 仍不装', clock.count === 0);
+    h.onInput('/r');                     // 又变回 /r
+    assert('再次变成 /r 重新装计时器', clock.count === 1);
+    clock.fireAll();
+    assert('这次触发了', fired === 1);
+  }
+
+  // --- 场景 3：反复输入 /r 时不累积多个触发 ---
+  {
+    const clock = makeClock();
+    let fired = 0;
+    const h = createHoldTrigger({ shouldArm: isRedrawShortcut, onFire: () => fired++, delayMs: 3000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    for (let i = 0; i < 5; i++) h.onInput('/r');
+    assert('★ 重复输入 /r 只保留 1 个待触发', clock.count === 1);
+    clock.fireAll();
+    assert('★ 只触发 1 次（不累积）', fired === 1);
+  }
+
+  // --- 场景 4：dispose 取消待触发 ---
+  {
+    const clock = makeClock();
+    let fired = 0;
+    const h = createHoldTrigger({ shouldArm: isRedrawShortcut, onFire: () => fired++, delayMs: 3000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    h.onInput('/r');
+    assert('dispose 前有 pending', h.isPending() === true);
+    h.dispose();
+    assert('★ dispose 后计时器被清掉', clock.count === 0);
+    assert('dispose 后 isPending 为 false', h.isPending() === false);
+    clock.fireAll();
+    assert('★ dispose 后不会触发（组件卸载不会改 store）', fired === 0);
+  }
+
+  // --- 场景 5：非 /r 输入从不装计时器（零空转）---
+  {
+    const clock = makeClock();
+    let fired = 0;
+    const h = createHoldTrigger({ shouldArm: isRedrawShortcut, onFire: () => fired++, delayMs: 3000, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    for (const t of ['你好', '帮我看看', '/help', '/resume']) h.onInput(t);
+    assert('★ 普通输入全程不装计时器（没有任何后台计时）', clock.count === 0);
+    assert('普通输入不会触发', fired === 0);
+  }
 }
 
 // ============================================================
