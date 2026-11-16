@@ -51,6 +51,15 @@ export interface TuiState {
    * 所以运行中打字不再被丢弃，按 Enter 入队，当前轮结束后由 readLine() 取队首。
    */
   queue: string[];
+  /**
+   * 全量重绘计数。变化时 `<Static key={redrawEpoch}>` 会重挂载，
+   * 历史日志按当前终端宽度重新发射一遍。
+   *
+   * 为什么需要：ink 的 `<Static>` 输出是**一次性写入 stdout** 的，resize 时
+   * `ink.js` 的 `resized()` 只 `log.clear()` 清掉动态区那一帧，历史留在终端里
+   * 宽度永不改变。所以换显示器后用户看到「什么都没变」。要重排只能重放。
+   */
+  redrawEpoch: number;
 }
 
 const EMPTY: TuiState = {
@@ -61,6 +70,7 @@ const EMPTY: TuiState = {
   waiting: false,
   status: null,
   queue: [],
+  redrawEpoch: 0,
 };
 
 export class TuiStore {
@@ -74,6 +84,18 @@ export class TuiStore {
 
   /** Ctrl+C / close() 时由工厂注入：卸载 Ink 并退出进程 */
   onExit: (() => void) | null = null;
+
+  /**
+   * 由工厂注入：让 ink 忘掉上一帧（`instance.clear()`）。
+   *
+   * 全量重绘时必须在重放前调用 —— 它会把 ink 的 `lastOutputHeight` 置 0，
+   * 之后重绘从光标当前位置开始写，而不是「按旧帧高度往上移」。
+   * 顺序反了会写到屏幕外面去。
+   */
+  onClearScreen: (() => void) | null = null;
+
+  /** 上次渲染时的终端列数。只在重绘判定里用，不参与 React 状态。 */
+  private lastColumns = process.stdout.columns || 80;
 
   /**
    * 运行期中断处理器（由主循环在一轮开始时注册）。
@@ -178,6 +200,40 @@ export class TuiStore {
 
   setStatus(status: StatusView | null): void {
     this.update({ status });
+  }
+
+  /** 触发一次全量重绘：`<Static>` 重挂载 → 历史按新宽度重放 */
+  requestRedraw(): void {
+    this.update({ redrawEpoch: this.state.redrawEpoch + 1 });
+  }
+
+  /**
+   * 无条件全量重绘：清屏 → 让 ink 忘掉旧帧 → Static 重挂载重放。
+   *
+   * 顺序不能变：
+   *   ① 清屏+清 scrollback+归位   ② instance.clear()   ③ epoch++
+   * 先 ③ 后 ② 的话，ink 会按旧帧高度往上移，把内容写到屏幕外。
+   */
+  fullRedraw(): void {
+    this.lastColumns = process.stdout.columns || 80;
+    // \x1b[2J 清可见屏，\x1b[3J 清 scrollback（否则重放的历史会在下面再写一份，
+    // 往上滚能看到两份不同宽度的同样内容），\x1b[H 光标归位。
+    process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
+    try { this.onClearScreen?.(); } catch { /* 清屏失败不影响重绘 */ }
+    this.requestRedraw();
+  }
+
+  /**
+   * 尺寸变了才重绘。返回是否真的重绘了。
+   *
+   * 检测成本 = 两个整数比较（纳秒级），重绘成本 = 清屏 + 重放全部历史（毫秒~百毫秒级）。
+   * 所以检测挂在已有时机上（回合结束 / 按键），只有真的变了才付重绘成本。
+   */
+  redrawIfResized(): boolean {
+    const cols = process.stdout.columns || 80;
+    if (cols === this.lastColumns) return false;
+    this.fullRedraw();
+    return true;
   }
 
   /**

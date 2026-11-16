@@ -216,8 +216,22 @@ function InputBox(
             )}
         </Box>
       </Box>
+      {/*
+        这一行必须整体 ≤ columns，否则折行 → 动态区实际高度比 ink 记账的多 1 行
+        → 光标定位偏移 → 重绘后底部边框错位（本次重绘功能的直接触发点）。
+
+        溢出源曾经不在 hintText 里，而在这里：hintText 本身 48 宽，再拼一个
+        `justifyContent="space-between"` 的 `Ctrl+C 退出`（12 列）就成 61，
+        60 列终端直接折行。所以预算要按「整行」算，不是按 hintText 自己算。
+      */}
       <Box justifyContent="space-between" marginTop={0}>
-        <Text color={colors.gray}>{hintText(bp, { running, queued })}</Text>
+        <Text color={colors.gray}>
+          {hintText(bp, {
+            running,
+            queued,
+            columns: columns - (bp.narrow ? 0 : HINT_RIGHT_RESERVE),
+          })}
+        </Text>
         {!bp.narrow && <Text color={colors.gray}>Ctrl+C 退出</Text>}
       </Box>
     </Box>
@@ -271,11 +285,25 @@ function QueueTray({ queue }: { queue: string[] }) {
 // ============================================================
 // App
 // ============================================================
+/**
+ * 底部提示行右侧「Ctrl+C 退出」占用的列数（显示宽 12）+ 1 列间隙。
+ * hintText 的可支配宽度 = columns - 这个值，否则整行折行。
+ */
+const HINT_RIGHT_RESERVE = 13;
+
 export function SessionApp({ store }: { store: TuiStore }) {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 
   useInput((input, key) => {
     if (input) debugInput('key', input, state.input.length);
+
+    // ---- 全量重绘 ----
+    // Ctrl+L 是 TUI 领域的通用重绘键（vim / less / 大多数终端程序都用它）。
+    // 无条件重绘：用户按它就是要「我现在要看到正确的东西」，不要替他判断需不需要。
+    if (key.ctrl && input === 'l') {
+      store.fullRedraw();
+      return;
+    }
 
     // ---- 中断 / 退出 的分流 ----
     // 关键：Ctrl+C 在「有活干」和「空闲」时语义完全不同。
@@ -328,6 +356,15 @@ export function SessionApp({ store }: { store: TuiStore }) {
       } else {
         store.insert(input);
       }
+
+      // `/r` = 重绘快捷键。输入框恰好只有这两个字符时触发。
+      // 检测成本就是一次字符串比较，不需要实时轮询尺寸 —— 贵的从来是重绘不是检测。
+      // 无论尺寸变没变都清空输入：留着 `/r` 的话用户接着打字会得到 `/r你好`。
+      if (store.getSnapshot().input === '/r') {
+        const redrawn = store.redrawIfResized();
+        store.clearLine();
+        if (!redrawn) store.append('system', '窗口尺寸未变化');
+      }
     }
   });
 
@@ -350,7 +387,10 @@ export function SessionApp({ store }: { store: TuiStore }) {
 
   return (
     <Box flexDirection="column">
-      <Static items={state.log}>
+      {/* key 绑定 redrawEpoch：变化时重挂载，历史按当前宽度重新发射一遍。
+          ink 的 <Static> 是「一次性写入 stdout」，resize 不会重排已写出的行，
+          所以重排只能靠重放（见 Plan/20261116-1437-tui-resize-redraw）。 */}
+      <Static key={state.redrawEpoch} items={state.log}>
         {(item: LogItem) => (
           <ErrorBoundary key={item.id} label={item.kind}>
             <LogLine item={item} />

@@ -82,6 +82,9 @@ export function createTuiCLI() {
     try { instance.unmount(); } finally { process.exit(0); }
   };
 
+  // 全量重绘要让 ink 先忘掉上一帧，否则它会按旧帧高度往上移，写到屏幕外。
+  store.onClearScreen = () => instance.clear();
+
   return {
     setBusy(busy: boolean): void {
       store.setBusy(busy);
@@ -214,6 +217,17 @@ export function createTuiCLI() {
         return;
       }
       store.append('system', sanitizeOutput(text));
+    },
+
+    /**
+     * 回合结束时由主循环调用：列数变了就全量重绘（历史按新宽度重排）。
+     *
+     * 为什么挂在回合结束而不常驻定时器：检测是两次整数比较（纳秒级），
+     * 重绘是清屏 + 重放全部历史（毫秒~百毫秒级）。挂已有时机上，
+     * 只有真的换了显示器/改了窗口大小才付这个成本。
+     */
+    redrawIfResized(): boolean {
+      return store.redrawIfResized();
     },
 
     /**

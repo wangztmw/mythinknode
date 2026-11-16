@@ -53,6 +53,13 @@ export function createCLI() {
     writeLines: (text: string) => ss.writeLines(text),
 
     /**
+     * classic 不需要全量重绘：主屏模式的 `onResize()` 会让网格重新布局，
+     * 备用屏本来就是整屏重绘。历史行随 terminal scrollback 走，不重排也不影响使用。
+     * 保留这个空实现，是为了让主循环不必区分两套 CLI。
+     */
+    redrawIfResized: (): boolean => false,
+
+    /**
      * 恢复会话时重放历史对话。与 TUI 版共用 historyToBlocks() 的重放规则，
      * 只是这里直接写行（不走 Ink）。
      */

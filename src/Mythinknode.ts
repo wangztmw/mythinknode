@@ -289,6 +289,9 @@ async function main() {
       if (!useTui) process.off('SIGINT', onSigint);
       // 无论如何都要放开输入，否则就是「进程活着但键盘失灵」。
       try { cli.setBusy(false); } catch { /* 忽略 */ }
+      // 回合结束顺手检查终端宽度：只有换了显示器 / 拖过窗口大小才真的重绘。
+      // 检测 = 两次整数比较；重绘 = 清屏 + 重放全部历史。挂在已有节点上，不常驻轮询。
+      try { cli.redrawIfResized?.(); } catch { /* 重绘失败不影响主循环 */ }
       // 中断或异常时 session 可能已由 session_loop 修好并落盘，这里再兜一次。
       try { session.save(); } catch (e) { console.error('[session] save failed:', (e as Error).message); }
     }
