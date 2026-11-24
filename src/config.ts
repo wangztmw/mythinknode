@@ -10,9 +10,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
+export type SearchProvider = 'auto' | 'deepseek' | 'tavily' | 'ddg';
+export type SearchBackend = 'deepseek' | 'tavily' | 'ddg';
+
 export interface ResolvedConfig {
   apiKey: string; model: string; provider: 'anthropic' | 'openai';
   openaiBase: string; tavilyApiKey?: string; local: boolean;
+  searchProvider?: SearchProvider; deepseekSearchKey?: string;
 }
 
 export class ConfigStore {
@@ -22,6 +26,8 @@ export class ConfigStore {
   openaiBase: string;
   tavilyApiKey?: string;
   local: boolean;
+  searchProvider?: SearchProvider;
+  deepseekSearchKey?: string;
 
   constructor() {
     const resolved = ConfigStore.resolve();
@@ -31,6 +37,8 @@ export class ConfigStore {
     this.openaiBase = resolved.openaiBase;
     this.tavilyApiKey = resolved.tavilyApiKey;
     this.local = resolved.local;
+    this.searchProvider = resolved.searchProvider;
+    this.deepseekSearchKey = resolved.deepseekSearchKey;
   }
 
   /** 环境变量 > 配置文件 */
@@ -50,6 +58,8 @@ export class ConfigStore {
       openaiBase: 'http://127.0.0.1:8080',
       tavilyApiKey: fileConfig.tavilyApiKey,
       local: true,
+      searchProvider: fileConfig.searchProvider,
+      deepseekSearchKey: fileConfig.deepseekSearchKey,
     };
   }
 
@@ -74,11 +84,15 @@ export class ConfigStore {
 
     const openaiBase = process.env.OPENAI_BASE_URL || fileConfig.openaiBase || 'https://api.deepseek.com';
 
-    return { apiKey, model, provider, openaiBase, tavilyApiKey: fileConfig.tavilyApiKey, local: false };
+    return {
+      apiKey, model, provider, openaiBase, tavilyApiKey: fileConfig.tavilyApiKey, local: false,
+      searchProvider: fileConfig.searchProvider,
+      deepseekSearchKey: fileConfig.deepseekSearchKey,
+    };
   }
 
   /** 合并写入 ~/.mythinknode/config.json */
-  save(partial: Partial<{ apiKey: string; model: string; provider: string; openaiBase: string; tavilyApiKey: string; visionProvider: string; visionModel: string }>): void {
+  save(partial: Partial<{ apiKey: string; model: string; provider: string; openaiBase: string; tavilyApiKey: string; visionProvider: string; visionModel: string; searchProvider: string; deepseekSearchKey: string }>): void {
     try {
       const dir = ConfigStore._dir();
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -119,7 +133,7 @@ export class ConfigStore {
   private static _dir(): string { return join(homedir(), '.mythinknode'); }
   private static _path(): string { return join(ConfigStore._dir(), 'config.json'); }
 
-  static _loadFile(): { apiKey?: string; model?: string; provider?: string; openaiBase?: string; tavilyApiKey?: string; visionProvider?: string; visionModel?: string; visionThinking?: boolean; localScriptsDir?: string } {
+  static _loadFile(): { apiKey?: string; model?: string; provider?: string; openaiBase?: string; tavilyApiKey?: string; visionProvider?: string; visionModel?: string; visionThinking?: boolean; localScriptsDir?: string; searchProvider?: SearchProvider; deepseekSearchKey?: string } {
     try {
       if (!existsSync(ConfigStore._path())) return {};
       const raw = readFileSync(ConfigStore._path(), 'utf-8');
@@ -132,6 +146,61 @@ export class ConfigStore {
 // 向后兼容导出（tools/search/WebSearchTool 等还在用 loadConfig）
 export function loadConfig(): { tavilyApiKey?: string } {
   return ConfigStore._loadFile();
+}
+
+/**
+ * 解析 WebSearch 的后端尝试顺序。
+ *
+ * 默认 `['deepseek', 'tavily', 'ddg']`（按可用性裁剪，`ddg` 永远在最后兜底）。
+ *
+ * **不要在这里 `new ConfigStore()`** —— 构造器走 `resolve()`，缺 api key 时直接
+ * `process.exit(1)`。搜索可用性与模型凭据是两件事：只要配了 tavily 或
+ * deepseekSearchKey，即使没有模型 key 也该能搜（测试、CI、嵌入式场景）。
+ * 同一个坑见下方 readUserMemory 的注释。
+ *
+ * 优先级：env `MYTHINKNODE_SEARCH` > config `searchProvider` > auto
+ */
+export function resolveSearchChain(): SearchBackend[] {
+  const forced = (process.env.MYTHINKNODE_SEARCH || '').trim().toLowerCase();
+  if (forced === 'deepseek' || forced === 'tavily' || forced === 'ddg') return [forced];
+
+  const fileConfig = ConfigStore._loadFile();
+  const configured = fileConfig.searchProvider;
+  if (configured && configured !== 'auto'
+      && (configured === 'deepseek' || configured === 'tavily' || configured === 'ddg')) {
+    return [configured];
+  }
+
+  const chain: SearchBackend[] = [];
+  if (searchKeyFor('deepseek')) chain.push('deepseek');
+  if (fileConfig.tavilyApiKey) chain.push('tavily');
+  chain.push('ddg');
+  return chain;
+}
+
+/**
+ * 取某个搜索后端可用的凭据；没有则返回 undefined。
+ *
+ * `deepseek` 的三重判定缺一不可：
+ *   - `provider === 'openai'`        → Anthropic 的 key 调不了 DeepSeek
+ *   - `openaiBase` 含 api.deepseek.com → 第三方 OpenAI 兼容代理没有 /v1/tools/search
+ *   - `apiKey` 以 `sk-` 开头          → 排除本地模式的假 key `sk-local`
+ */
+export function searchKeyFor(backend: SearchBackend): string | undefined {
+  if (backend === 'tavily') return ConfigStore._loadFile().tavilyApiKey;
+  if (backend === 'ddg') return 'ddg';
+
+  const envKey = process.env.MYTHINKNODE_DEEPSEEK_SEARCH_KEY;
+  if (envKey) return envKey;
+
+  const fileConfig = ConfigStore._loadFile();
+  if (fileConfig.deepseekSearchKey) return fileConfig.deepseekSearchKey;
+
+  const modelKey = process.env.MYTHINKNODE_API_KEY || process.env.ANTHROPIC_API_KEY || fileConfig.apiKey || '';
+  const base = process.env.OPENAI_BASE_URL || fileConfig.openaiBase || 'https://api.deepseek.com';
+  const isOpenAI = modelKey.startsWith('sk-') && !modelKey.startsWith('sk-ant-');
+  if (isOpenAI && base.includes('api.deepseek.com')) return modelKey;
+  return undefined;
 }
 
 /**

@@ -7,14 +7,9 @@
 const TAVILY_API_BASE = 'https://api.tavily.com/search';
 
 import { truncateSafe } from '../../util/text.js';
+import type { SearchHit } from './types.js';
 
-export interface TavilyResult {
-  title: string;
-  url: string;
-  description: string;
-}
-
-export async function tavilySearch(query: string, apiKey: string, timeout = 12000): Promise<TavilyResult[] | null> {
+export async function tavilySearch(query: string, apiKey: string, timeout = 12000): Promise<SearchHit[] | null> {
   try {
     const r = await fetch(TAVILY_API_BASE, {
       method: 'POST',
@@ -48,6 +43,7 @@ export async function tavilySearch(query: string, apiKey: string, timeout = 1200
       // slice 按码元切会从代理对正中切断，留下半个字符 →
       // 落进 messages 后让整个会话永久 400（2026-11-23 那次就是这里）。
       description: truncateSafe(r.content || '', 300),
+      source: 'tavily' as const,
     }));
   } catch {
     return null;
