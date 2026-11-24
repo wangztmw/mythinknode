@@ -1,9 +1,9 @@
 export const DESCRIPTION = `Search the web for current information.
 
 Backends (tried in order, first non-empty wins): DeepSeek Search (best CJK coverage,
-returns publish dates) → Tavily → DuckDuckGo scraping. 8s timeout per backend.
+returns publish dates) → Tavily. 8s timeout per backend.
 
-Query operators — supported by the primary backend. Use them, they are free:
+Query operators — supported by the DeepSeek backend. Use them, they are free:
   site:github.com        restrict to a site   (multiple: site:a OR site:b)
   -site:example.com      exclude a site
   "exact phrase"         exact phrase match

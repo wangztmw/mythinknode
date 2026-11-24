@@ -205,13 +205,17 @@ console.log('\n=== 7. resolveSearchChain ===\n');
   assert("env=tavily → ['tavily']", JSON.stringify(resolveSearchChain()) === '["tavily"]',
     JSON.stringify(resolveSearchChain()));
 
+  // ddg 已删除（2026-11-24）。强制它必须被当作非法值忽略，而不是返回 ['ddg']
+  // 让工具去调一个不存在的后端。
   process.env.MYTHINKNODE_SEARCH = 'ddg';
-  assert("env=ddg → ['ddg']", JSON.stringify(resolveSearchChain()) === '["ddg"]',
-    JSON.stringify(resolveSearchChain()));
+  const ghost = resolveSearchChain();
+  assert("env=ddg（已删除）被识别为非法值，不返回 ['ddg']",
+    JSON.stringify(ghost) !== '["ddg"]', JSON.stringify(ghost));
 
   process.env.MYTHINKNODE_SEARCH = 'nonsense';
   const auto = resolveSearchChain();
-  assert('非法 env 被忽略，走 auto', auto.length >= 1 && auto[auto.length - 1] === 'ddg',
+  assert('非法 env 被忽略，走 auto',
+    Array.isArray(auto) && auto.every(b => b === 'deepseek' || b === 'tavily'),
     JSON.stringify(auto));
 
   if (saved === undefined) delete process.env.MYTHINKNODE_SEARCH;
@@ -243,8 +247,8 @@ console.log('\n=== 8. 链式回退（隔离 HOME，不碰真实配置） ===\n')
     delete process.env.MYTHINKNODE_DEEPSEEK_SEARCH_KEY;
     delete process.env.OPENAI_BASE_URL;
 
-    assert('隔离后 auto 链 = deepseek→tavily→ddg',
-      JSON.stringify(resolveSearchChain()) === '["deepseek","tavily","ddg"]',
+    assert('隔离后 auto 链 = deepseek→tavily',
+      JSON.stringify(resolveSearchChain()) === '["deepseek","tavily"]',
       JSON.stringify(resolveSearchChain()));
 
     // deepseek 500、tavily 正常 → 必须拿到 tavily 的结果
@@ -259,17 +263,20 @@ console.log('\n=== 8. 链式回退（隔离 HOME，不碰真实配置） ===\n')
     assert('确实先试了 deepseek', calls.some(c => c.url.includes(DS_URL)));
     assert('确实试了 tavily', calls.some(c => c.url.includes(TV_URL)));
 
-    // 两者皆失败 → 落 ddg（ddg 会真的走网络，这里只断言不抛且返回字符串）
+    // 两个后端都 500 → 「无结果」，不抛
     restoreFetch();
     mockFetch([
       { match: u => u.includes(DS_URL), status: 500, text: 'down' },
       { match: u => u.includes(TV_URL), status: 500, text: 'down' },
-      { match: u => u.includes('duckduckgo.com'), text: '<html></html>' },
     ]);
     const out2 = await WebSearchTool.call({ query: 'q-unique-xyz' }, {});
-    assert('全链失败 → 仍返回字符串不抛',
+    assert('两后端皆失败 → 返回 (no results) 不抛',
       typeof out2.data === 'string' && out2.data.includes('q-unique-xyz'),
       String(out2.data).slice(0, 120));
+    assert('两后端确实都试过', calls.length === 2,
+      String(calls.map(c => c.url.split('/')[2]).join(',')));
+    assert('不再请求 duckduckgo', !calls.some(c => c.url.includes('duckduckgo')),
+      String(calls.map(c => c.url).join(',')));
   } finally {
     restoreFetch();
     process.env.HOME = savedHome;
@@ -282,7 +289,61 @@ console.log('\n=== 8. 链式回退（隔离 HOME，不碰真实配置） ===\n')
 
 
 // ============================================================
-console.log('\n=== 9. fmt 渲染 ===\n');
+console.log('\n=== 9. 空链：一个后端都没配（删掉 ddg 后的新行为） ===\n');
+// ============================================================
+{
+  const tmp = mkdtempSync(join(tmpdir(), 'mtn-nosearch-'));
+  const savedHome = process.env.HOME;
+  const savedKeys = {
+    api: process.env.MYTHINKNODE_API_KEY,
+    search: process.env.MYTHINKNODE_SEARCH,
+    ds: process.env.MYTHINKNODE_DEEPSEEK_SEARCH_KEY,
+    base: process.env.OPENAI_BASE_URL,
+    anth: process.env.ANTHROPIC_API_KEY,
+  };
+  try {
+    // 空配置：没有 apiKey、没有 tavilyApiKey
+    mkdirSync(join(tmp, '.mythinknode'), { recursive: true });
+    writeFileSync(join(tmp, '.mythinknode', 'config.json'), JSON.stringify({}));
+    process.env.HOME = tmp;
+    delete process.env.MYTHINKNODE_API_KEY;
+    delete process.env.MYTHINKNODE_SEARCH;
+    delete process.env.MYTHINKNODE_DEEPSEEK_SEARCH_KEY;
+    delete process.env.OPENAI_BASE_URL;
+    delete process.env.ANTHROPIC_API_KEY;
+
+    assert('无任何凭据 → 链为空数组',
+      JSON.stringify(resolveSearchChain()) === '[]', JSON.stringify(resolveSearchChain()));
+
+    const { WebSearchTool } = await import(D + 'tools/search/WebSearchTool/WebSearchTool.js');
+    // 空链时**不应该发起任何网络请求**
+    mockFetch([]);
+    const out = await WebSearchTool.call({ query: '任意查询' }, {});
+    assert('空链不发网络请求', calls.length === 0, String(calls.length));
+    assert('空链 → 明确提示缺后端，而非「无结果」',
+      typeof out.data === 'string'
+        && out.data.includes('no search backend configured')
+        && !out.data.includes('(no results for'),
+      String(out.data).slice(0, 160));
+    assert('提示里给出配置位置', out.data.includes('config.json'), String(out.data).slice(0, 160));
+    assert('提示里劝模型别再重试', /use prior knowledge/i.test(out.data), String(out.data).slice(0, 160));
+    restoreFetch();
+  } finally {
+    restoreFetch();
+    process.env.HOME = savedHome;
+    for (const [k, v] of Object.entries({
+      MYTHINKNODE_API_KEY: savedKeys.api, MYTHINKNODE_SEARCH: savedKeys.search,
+      MYTHINKNODE_DEEPSEEK_SEARCH_KEY: savedKeys.ds, OPENAI_BASE_URL: savedKeys.base,
+      ANTHROPIC_API_KEY: savedKeys.anth,
+    })) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ============================================================
+console.log('\n=== 10. fmt 渲染 ===\n');
 // ============================================================
 {
   const mod = await import(D + 'tools/search/WebSearchTool/WebSearchTool.js');

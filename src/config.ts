@@ -10,8 +10,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
-export type SearchProvider = 'auto' | 'deepseek' | 'tavily' | 'ddg';
-export type SearchBackend = 'deepseek' | 'tavily' | 'ddg';
+export type SearchProvider = 'auto' | 'deepseek' | 'tavily';
+export type SearchBackend = 'deepseek' | 'tavily';
 
 export interface ResolvedConfig {
   apiKey: string; model: string; provider: 'anthropic' | 'openai';
@@ -151,7 +151,15 @@ export function loadConfig(): { tavilyApiKey?: string } {
 /**
  * 解析 WebSearch 的后端尝试顺序。
  *
- * 默认 `['deepseek', 'tavily', 'ddg']`（按可用性裁剪，`ddg` 永远在最后兜底）。
+ * 默认 `['deepseek', 'tavily']`（按可用性裁剪，可能为空）。
+ *
+ * **返回值可能为空数组** —— 表示一个后端都没配。调用方必须区分
+ * 「没配后端」和「搜到 0 条」，不能都用 `(no results for: …)` 搪塞。
+ *
+ * 历史：这里曾经有过第三个后端 `ddg`（抓 lite.duckduckgo.com 的 HTML 用正则抠）。
+ * 因为 Tavily 有 key 时永远走 Tavily，它从上线的 4 个月里**从未被执行过**，
+ * 也就没人发现它早就坏了 —— 强制走它实测 21 秒返回 0 条。已于 2026-11-24 删除，
+ * 详见 Plan/lessons/L38-untested-fallback-is-fake.md。
  *
  * **不要在这里 `new ConfigStore()`** —— 构造器走 `resolve()`，缺 api key 时直接
  * `process.exit(1)`。搜索可用性与模型凭据是两件事：只要配了 tavily 或
@@ -162,19 +170,18 @@ export function loadConfig(): { tavilyApiKey?: string } {
  */
 export function resolveSearchChain(): SearchBackend[] {
   const forced = (process.env.MYTHINKNODE_SEARCH || '').trim().toLowerCase();
-  if (forced === 'deepseek' || forced === 'tavily' || forced === 'ddg') return [forced];
+  if (forced === 'deepseek' || forced === 'tavily') return [forced];
 
   const fileConfig = ConfigStore._loadFile();
   const configured = fileConfig.searchProvider;
   if (configured && configured !== 'auto'
-      && (configured === 'deepseek' || configured === 'tavily' || configured === 'ddg')) {
+      && (configured === 'deepseek' || configured === 'tavily')) {
     return [configured];
   }
 
   const chain: SearchBackend[] = [];
   if (searchKeyFor('deepseek')) chain.push('deepseek');
   if (fileConfig.tavilyApiKey) chain.push('tavily');
-  chain.push('ddg');
   return chain;
 }
 
@@ -182,13 +189,12 @@ export function resolveSearchChain(): SearchBackend[] {
  * 取某个搜索后端可用的凭据；没有则返回 undefined。
  *
  * `deepseek` 的三重判定缺一不可：
- *   - `provider === 'openai'`        → Anthropic 的 key 调不了 DeepSeek
+ *   - 以 `sk-` 开头且不是 `sk-ant-`  → Anthropic 的 key 调不了 DeepSeek
  *   - `openaiBase` 含 api.deepseek.com → 第三方 OpenAI 兼容代理没有 /v1/tools/search
- *   - `apiKey` 以 `sk-` 开头          → 排除本地模式的假 key `sk-local`
+ *   - 排除本地模式的假 key `sk-local`  → 本地 base 是 127.0.0.1，已被上一条挡住，这里是双保险
  */
 export function searchKeyFor(backend: SearchBackend): string | undefined {
   if (backend === 'tavily') return ConfigStore._loadFile().tavilyApiKey;
-  if (backend === 'ddg') return 'ddg';
 
   const envKey = process.env.MYTHINKNODE_DEEPSEEK_SEARCH_KEY;
   if (envKey) return envKey;
