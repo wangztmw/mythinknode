@@ -5,6 +5,7 @@ import { buildTool, type ToolUseContext, type ToolResult } from '../../core/Tool
 import { runCommand } from '../run.js';
 import { currentSignal } from '../../../agent/interrupt.js';
 import { DESCRIPTION } from './prompt.js';
+import { truncateSafe } from '../../../util/text.js';
 
 const inputSchema = z.object({
   command: z.string().describe('Shell command to execute'),
@@ -101,7 +102,8 @@ export const BashTool = buildTool({
       child.on('close', code => {
         const out = code === 0 ? stdout || '(no output)' : `Exit ${code}\n${stdout}\n${stderr}`;
         ctx.engine!.completeMember(task.id, out);
-        const preview = out.slice(0, 1000);
+        // truncateSafe：命令输出常含 emoji/中文，slice 会切半个代理项
+        const preview = truncateSafe(out, 1000);
         const hint = out.length > 1000 ? `\n... (${out.length - 1000} more chars. Use Agent(check, ${task.id}) for full output.)` : '';
         ctx.engine!.onNotify?.(`[Bash "${description || command.slice(0, 60)}" completed${code === 0 ? '' : ` (exit ${code})`}]:\n${preview}${hint}`);
       });

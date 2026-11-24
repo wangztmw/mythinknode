@@ -7,6 +7,7 @@ import { resolveDescription, type Tools } from '../tools/core/Tool.js';
 import type { LLMProvider, ChatMessage, LLMResponse } from './types.js';
 import { fetchWithRetry } from './retry.js';
 import { parseToolArgs } from './toolargs.js';
+import { sanitizeDeep, truncateSafe } from '../util/text.js';
 
 export const openaiProvider: LLMProvider = {
   name: 'openai',
@@ -70,20 +71,25 @@ export const openaiProvider: LLMProvider = {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({
+      // sanitizeDeep: 出口消毒，剥掉孤立代理项（半个 emoji 之类）。
+      // DeepSeek 用 Rust/serde_json，读到 `\ud83c` 后必须紧跟 `\u` 拼代理对，
+      // 否则报 "unexpected end of hex escape" → 整个请求 400，且因历史重发而
+      // 永久 400（2026-11-23 那次会话报废就是这个）。Node 的 JSON 对此宽容，
+      // 本地拦不住，只能在出口剥。详见 src/util/text.ts 文件头。
+      body: JSON.stringify(sanitizeDeep({
         model,
         messages: apiMessages,
         max_tokens: maxTokens ?? 384000,
         tools,
         tool_choice: 'auto',
-      }),
+      })),
     }, 10, 120_000, 600_000, signal);
-    if (!ok) throw new Error(`API ${status}: ${text.slice(0, 200)}`);
+    if (!ok) throw new Error(`API ${status}: ${truncateSafe(text, 200)}`);
     let d: Record<string, unknown>;
     try {
       d = JSON.parse(text) as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`Invalid JSON from API: ${(e as Error).message}`.slice(0, 200));
+      throw new Error(truncateSafe(`Invalid JSON from API: ${(e as Error).message}`, 200));
     }
     const choice = (d.choices as Array<Record<string, unknown>>)?.[0];
     const msg = choice?.message as Record<string, unknown> | undefined;
@@ -107,7 +113,7 @@ export const openaiProvider: LLMProvider = {
         };
         if (!parsed.ok) {
           block._argError = parsed.error;
-          block._rawArgs = typeof fn.arguments === 'string' ? fn.arguments.slice(0, 400) : String(fn.arguments).slice(0, 400);
+          block._rawArgs = truncateSafe(typeof fn.arguments === 'string' ? fn.arguments : String(fn.arguments), 400);
         }
         content.push(block);
       }

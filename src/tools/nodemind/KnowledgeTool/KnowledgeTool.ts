@@ -3,6 +3,7 @@ import { buildTool, type ToolUseContext, type ToolResult } from '../../core/Tool
 import { DESCRIPTION } from './prompt.js';
 import { getNodeMindStore, getSearchLLM } from '../../../nodemind/nodeMind_manage.js';
 import { searchTree } from '../../../nodemind/preNavigator.js';
+import { truncateSafe } from '../../../util/text.js';
 
 const inputSchema = z.object({
   action: z.enum(['search', 'read', 'browse']).describe('search=query one layer / read=full node / browse=children'),
@@ -29,7 +30,7 @@ export const KnowledgeTool = buildTool({
       const node = store.getNode(nodeId);
       if (!node) return { data: `Node "${nodeId}" not found.` };
 
-      let result = `${node.children.length > 0 ? '📁' : '📋'} **${node.title}**\nkeywords: \`${node.keywords.join(', ')}\`\n${node.content.slice(0, 200)}`;
+      let result = `${node.children.length > 0 ? '📁' : '📋'} **${node.title}**\nkeywords: \`${node.keywords.join(', ')}\`\n${truncateSafe(node.content, 200)}`;
 
       if (node.attrs.length > 0) {
         result += `\n\n### Attrs (${node.attrs.length})`;

@@ -6,6 +6,7 @@ import { z } from 'zod/v4';
 import { resolveDescription, type Tools } from '../tools/core/Tool.js';
 import type { LLMProvider, ChatMessage, LLMResponse } from './types.js';
 import { fetchWithRetry } from './retry.js';
+import { sanitizeDeep, truncateSafe } from '../util/text.js';
 
 export const anthropicProvider: LLMProvider = {
   name: 'anthropic',
@@ -57,14 +58,16 @@ export const anthropicProvider: LLMProvider = {
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01',
       },
-      body: JSON.stringify(body),
+      // 同 openai.ts：出口消毒，剥掉孤立代理项（半个 emoji 会让严格 JSON
+      // 解析器报 "unexpected end of hex escape"，请求永久 400）。
+      body: JSON.stringify(sanitizeDeep(body)),
     }, 10, 120_000, 600_000, signal);
-    if (!ok) throw new Error(`API ${status}: ${text.slice(0, 200)}`);
+    if (!ok) throw new Error(`API ${status}: ${truncateSafe(text, 200)}`);
     let d: Record<string, unknown>;
     try {
       d = JSON.parse(text) as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`Invalid JSON from API: ${(e as Error).message}`.slice(0, 200));
+      throw new Error(truncateSafe(`Invalid JSON from API: ${(e as Error).message}`, 200));
     }
     return {
       content: (d.content as Array<unknown>) || [],

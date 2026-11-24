@@ -21,6 +21,7 @@ import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { ConfigStore } from '../../config.js';
+import { truncateSafe } from '../../util/text.js';
 
 export const VISION_BASE = 'http://127.0.0.1:8081';
 export const VISION_MODEL = 'qwen3-vl-8b';
@@ -303,7 +304,7 @@ async function analyzeImageCloud(
 
   if (!res.ok) {
     const t = await res.text().catch(() => '');
-    return { text: `Error: 云端视觉 API ${res.status}: ${t.slice(0, 300)}` };
+    return { text: `Error: 云端视觉 API ${res.status}: ${truncateSafe(t, 300)}` };
   }
   return extractResult(await res.json() as ChatResult);
 }
@@ -363,7 +364,7 @@ async function analyzeImageLocal(
 
   if (!res.ok) {
     const t = await res.text().catch(() => '');
-    return { text: `Error: 视觉模型 API ${res.status}: ${t.slice(0, 300)}` };
+    return { text: `Error: 视觉模型 API ${res.status}: ${truncateSafe(t, 300)}` };
   }
   return extractResult(await res.json() as ChatResult);
 }

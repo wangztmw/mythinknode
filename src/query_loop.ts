@@ -6,6 +6,7 @@
 import { AgentEngine } from './agent/agent_def.js';
 import type { ProgressEvent, MergedTool } from './agent/progress.js';
 import type { ChatMessage } from './llm/types.js';
+import { stripLoneSurrogates } from './util/text.js';
 
 export interface LoopResult {
   status: 'success' | 'blocked' | 'killed' | 'crashed' | 'max_rounds';
@@ -195,13 +196,18 @@ async function executeTools(
             }), callTimeout)
           ),
         ]);
-        output = typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+        // 入口消毒：工具输出落进 messages 之前，先剥掉孤立代理项。
+        // 工具常用 slice 截外部文本（网页/命令输出），可能切开 emoji 的代理对，
+        // 留下半个字符。这类数据一旦进 messages 就会被落盘并每轮重发，
+        // 让整个会话永久 400（2026-11-23 会话报废即此）。详见 src/util/text.ts。
+        const raw = typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+        output = stripLoneSurrogates(raw);
         timedOut = !!(r as any)._timeout;
         if ((r as any)._interrupted) {
           // 记下中断状态，让调用方决定是否提前结束整轮
           interruptedDuringTools = true;
         }
-      } catch (e) { output = `Error: ${(e as Error).message}`; }
+      } catch (e) { output = stripLoneSurrogates(`Error: ${(e as Error).message}`); }
     } else { output = `Unknown tool: ${b.name}`; }
     if (updateStats) {
       const summary = tool?.getToolUseSummary?.(b.input || {}) || b.name!;

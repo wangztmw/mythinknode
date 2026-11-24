@@ -1,6 +1,7 @@
 import { z } from 'zod/v4';
 import { buildTool, type ToolUseContext, type ToolResult } from '../../core/Tool.js';
 import { DESCRIPTION } from './prompt.js';
+import { truncateSafe } from '../../../util/text.js';
 
 const inputSchema = z.object({
   url: z.string().describe('URL to fetch'),
@@ -23,7 +24,7 @@ export const WebFetchTool = buildTool({
       });
       if (!r.ok) return { data: `Fetch failed after ${Date.now() - start}ms: ${r.status}` };
       const html = await r.text();
-      const text = html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 5000);
+      const text = truncateSafe(html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(), 5000);
       return { data: `${text}\n\n(Prompt: ${prompt})` };
     } catch (e) {
       const elapsed = Date.now() - start;

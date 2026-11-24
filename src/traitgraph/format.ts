@@ -4,6 +4,7 @@
  */
 import type { TraitNode, TraitEdge } from './schema.js';
 import type { TraitGraphStore } from './store.js';
+import { truncateSafe } from '../util/text.js';
 
 function statusBadge(n: TraitNode): string {
   switch (n.status) {
@@ -29,7 +30,7 @@ export function renderNode(n: TraitNode): string {
 export function renderEdge(e: TraitEdge): string {
   const outcome = e.outcome === 'success' ? '✓成功' : '✗失败';
   const dead = e.dead ? ' [DEAD]' : '';
-  return `- **${e.id}**${dead} ${e.outcome === 'success' ? '✓' : '✗'}: ${e.action} → ${e.result.slice(0, 120)}`;
+  return `- **${e.id}**${dead} ${e.outcome === 'success' ? '✓' : '✗'}: ${e.action} → ${truncateSafe(e.result, 120)}`;
 }
 
 /** 状态视图:frontier + 主路径 + 全部节点 + 死边 */
@@ -42,7 +43,7 @@ export function renderStatus(store: TraitGraphStore): string {
   const out: string[] = [];
   const frontier = store.getFrontier();
   if (frontier) {
-    out.push(`**当前前沿(frontier):** ${statusBadge(frontier)} ${frontier.id} — ${frontier.goal.slice(0, 60)}`);
+    out.push(`**当前前沿(frontier):** ${statusBadge(frontier)} ${frontier.id} — ${truncateSafe(frontier.goal, 60)}`);
     const path = store.pathToFrontier();
     if (path.length > 0) {
       out.push(`**主路径:** ${path.map(n => `${n.id}(${n.status})`).join(' → ')}`);
@@ -54,7 +55,7 @@ export function renderStatus(store: TraitGraphStore): string {
   const deadEdges = store.listEdges().filter(e => e.dead);
   out.push(`\n**节点 (${nodes.length}):**`);
   for (const n of nodes) {
-    out.push(`- ${statusBadge(n)} ${n.id} [${n.status}] ${n.goal.slice(0, 50)}${n.keywords.length ? ` — \`${n.keywords.join(',')}\`` : ''}`);
+    out.push(`- ${statusBadge(n)} ${n.id} [${n.status}] ${truncateSafe(n.goal, 50)}${n.keywords.length ? ` — \`${n.keywords.join(',')}\`` : ''}`);
   }
 
   const liveEdges = store.listEdges().filter(e => !e.dead);

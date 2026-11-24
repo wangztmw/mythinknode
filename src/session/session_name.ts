@@ -23,12 +23,13 @@ export const SUFFIX_SHARE = 6;
  *
  * 不能用 `str.slice(0, n)`：它按 UTF-16 码元计数，会把 emoji（代理对）
  * 或某些组合字符切成半个 —— 产生乱码并可能让目录名无法创建。
+ *
+ * 实现在 src/util/text.ts（truncateSafe），这里保留别名以便既有调用点不变。
+ * 升级原因见 L21：同一个缺陷在「工具输出 → 网络协议」路径上会导致会话永久 400，
+ * 所以截断逻辑必须全仓唯一。
  */
-export function truncateChars(text: string, max: number): string {
-  if (max <= 0) return '';
-  const chars = Array.from(text);
-  return chars.length <= max ? text : chars.slice(0, max).join('');
-}
+export { truncateSafe as truncateChars } from '../util/text.js';
+import { truncateSafe as truncateChars } from '../util/text.js';
 
 /**
  * 分配基础名与尾缀的份额。

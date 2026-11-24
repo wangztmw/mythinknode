@@ -5,6 +5,7 @@ import type { MemberState } from '../../../agent/agent_def.js';
 import { SUB_AGENT_PROMPT } from '../../../agent/agent_def.js';
 import { agentLoop } from '../../../query_loop.js';
 import type { ChatMessage } from '../../../llm/types.js';
+import { truncateSafe } from '../../../util/text.js';
 
 const inputSchema = z.object({
   action: z.enum(['spawn', 'check', 'wait_any', 'direct', 'kill']).describe(
@@ -27,9 +28,9 @@ function fmtMember(m: MemberState): string {
     line += ` — round ${m.agentLoop.roundCount}, ${m.agentLoop.toolUseCount} tools`;
     if (m.agentLoop.lastActivity) line += `, last: ${m.agentLoop.lastActivity}`;
   }
-  if (m.feedback) line += `\n       💬 "${m.feedback.slice(0, 100)}"`;
+  if (m.feedback) line += `\n       💬 "${truncateSafe(m.feedback, 100)}"`;
   if (m.output && m.status !== 'running' && m.status !== 'blocked') {
-    line += ` → ${m.output.slice(0, 80)}`;
+    line += ` → ${truncateSafe(m.output, 80)}`;
   }
   return line;
 }
@@ -80,10 +81,10 @@ export const AgentTool = buildTool({
       if (m.agentLoop && m.status === 'running') {
         result += `\nLive progress:\n  Round: ${m.agentLoop.roundCount}/10\n  Tools called: ${m.agentLoop.toolUseCount}\n`;
         if (m.agentLoop.lastActivity) result += `  Last activity: ${m.agentLoop.lastActivity}\n`;
-        if (m.agentLoop.lastOutput) result += `  Last output: ${m.agentLoop.lastOutput.slice(0, 300)}\n`;
+        if (m.agentLoop.lastOutput) result += `  Last output: ${truncateSafe(m.agentLoop.lastOutput, 300)}\n`;
       }
       if (m.output) {
-        result += `\nOutput:\n${m.output.slice(0, 3000)}`;
+        result += `\nOutput:\n${truncateSafe(m.output, 3000)}`;
         if (m.output.length > 3000) result += `\n... (${m.output.length - 3000} more chars)`;
       }
       return { data: result };
@@ -149,7 +150,7 @@ export const AgentTool = buildTool({
         if (member.agentLoop) {
           member.agentLoop.toolUseCount++;
           member.agentLoop.lastActivity = `${name}(${summary})`;
-          member.agentLoop.lastOutput = output.slice(0, 200);
+          member.agentLoop.lastOutput = truncateSafe(output, 200);
         }
         if (feedback) {
           member.feedback = feedback;

@@ -3,6 +3,7 @@ import { buildTool, type ToolUseContext, type ToolResult } from '../../core/Tool
 import { DESCRIPTION } from './prompt.js';
 import { loadConfig } from '../../../config.js';
 import { tavilySearch } from '../tavily.js';
+import { truncateSafe } from '../../../util/text.js';
 
 const inputSchema = z.object({
   query: z.string().describe('Search query'),
@@ -37,7 +38,7 @@ async function duckDuckGoSearch(query: string): Promise<string> {
         const desc = (m[3] || '').replace(/<[^>]*>/g, '').trim();
         if (!title || seen.has(u)) continue;
         seen.add(u);
-        results.push(`${title}\n  ${u}${desc ? `\n  ${desc.slice(0, 150)}` : ''}`);
+        results.push(`${title}\n  ${u}${desc ? `\n  ${truncateSafe(desc, 150)}` : ''}`);
       }
       if (results.length > 0) return results.join('\n\n');
     } catch (e) {
@@ -89,5 +90,5 @@ export const WebSearchTool = buildTool({
 
   async prompt() { return `## WebSearch\n${DESCRIPTION}\nInput: { query }`; },
   userFacingName: () => 'WebSearch',
-  getToolUseSummary({ query }: Partial<z.infer<typeof inputSchema>>) { return query ? `"${query.slice(0, 50)}"` : null; },
+  getToolUseSummary({ query }: Partial<z.infer<typeof inputSchema>>) { return query ? `"${truncateSafe(query, 50)}"` : null; },
 });

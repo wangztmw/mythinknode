@@ -6,6 +6,8 @@
 
 const TAVILY_API_BASE = 'https://api.tavily.com/search';
 
+import { truncateSafe } from '../../util/text.js';
+
 export interface TavilyResult {
   title: string;
   url: string;
@@ -42,7 +44,10 @@ export async function tavilySearch(query: string, apiKey: string, timeout = 1200
     return results.map(r => ({
       title: r.title || '',
       url: r.url || '',
-      description: (r.content || '').slice(0, 300),
+      // truncateSafe 而非 slice：content 是网页原文，含 emoji/CJK，
+      // slice 按码元切会从代理对正中切断，留下半个字符 →
+      // 落进 messages 后让整个会话永久 400（2026-11-23 那次就是这里）。
+      description: truncateSafe(r.content || '', 300),
     }));
   } catch {
     return null;
