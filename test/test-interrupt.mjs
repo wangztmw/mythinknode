@@ -251,7 +251,13 @@ console.log('\n=== 5. 结构：接线正确 ===\n');
   assert('用局部别名避开 preRoundCheck 的 signal 遮蔽', /const abortSignal = params\.signal/.test(ql));
   assert('循环顶部检查中断', /if \(abortSignal\?\.aborted\)/.test(ql));
   assert('LLM 调用传 signal', /llm\.chat\([^)]*abortSignal\)/.test(ql) || /chat\(messages[^;]*abortSignal/.test(ql));
-  assert('工具执行传 signal', /serialTools, silent, abortSignal\)/.test(ql));
+  // 工具执行必须拿到 signal。改前直接传 abortSignal；现在传合成信号 toolSignal
+  // （用户中断 ⊕ 绝对墙钟天花板），所以断言改成「传的是由 abortSignal 合成的那个信号」。
+  // 只断言 `abortSignal)` 字面量会让这个测试变成「改动即红」的假护栏。
+  assert('工具执行传 signal', /serialTools, silent, toolSignal\)/.test(ql));
+  assert('toolSignal 合成了用户 signal',
+    /AbortSignal\.any\(\[abortSignal, budgetCtrl\.signal\]\)/.test(ql)
+    || /:\s*abortSignal\s*;?\s*$/m.test(ql));
   assert('abort 映射为 killed 而非 crashed', /isUserAbort/.test(ql) && /return done\('killed'/.test(ql));
   assert('中断前先 pushResults（保证 tool_result 配对）',
     ql.indexOf('pushResults(messages, engine, toolResults)') < ql.indexOf('exec.interrupted'));

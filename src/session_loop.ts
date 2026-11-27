@@ -20,6 +20,39 @@ import { renderNode } from './traitgraph/format.js';
 import type { ChatMessage } from './llm/types.js';
 import { beginRun, endRun, type RunHandle } from './agent/interrupt.js';
 import { repairDanglingToolUses, interruptNotice } from './session/session_integrity.js';
+import type { LoopResult } from './query_loop.js';
+
+// ---- 撞预算护栏后的交代（软着陆） ----
+
+/**
+ * `[CHECKPOINT]`：撞护栏时给模型一段结构化说明。
+ *
+ * 为什么必须有：`blocked` 属于 committed（会落盘/压缩/反思），但改前消息流里
+ * **一个字都没有**说明「为什么停」。模型下一轮看到的是正常的工具结果流，
+ * 会按原计划继续 —— 包括已经花了 40 分钟装好的东西，从头再装一遍。
+ *
+ * 内容只写**模型自己推不出来的事实**：停了多久、多少轮、时间花在模型还是工具、
+ * 后台还有哪些任务在跑。不给建议清单（真正的指路在 blockedReason 里）。
+ */
+function checkpointNotice(r: LoopResult, running: Array<{ id: string; subject: string }>): string {
+  const s = (ms?: number) => `${Math.round((ms ?? 0) / 1000)}s`;
+  const parts: string[] = [];
+  const why = r.status === 'max_rounds' ? '轮数预算用尽' : '时间/成本预算用尽';
+  parts.push(`[CHECKPOINT] ${why}：本次运行在第 ${r.roundCount ?? 0} 轮后主动收工（未崩溃，会话已保存）。`);
+  if (r.blockedReason) parts.push(`原因：${r.blockedReason}`);
+  parts.push(
+    `本次耗时构成：模型 ${s(r.llmMs)}，工具 ${s(r.toolMs)}，`
+    + `tokens ${(r.inputTokens ?? 0) + (r.outputTokens ?? 0)}。`
+    + (r.slowestTools && r.slowestTools.length > 0
+      ? `最慢的工具：${r.slowestTools.map(t => `${t.name} ${s(t.ms)}`).join('、')}。`
+      : ''),
+  );
+  if (running.length > 0) {
+    parts.push(`后台仍有任务在跑：${running.map(m => `${m.id}（${m.subject}）`).join('、')}。用 Agent(action='check', taskId=...) 取结果，不要重新启动它们。`);
+  }
+  parts.push('继续之前先看已完成的部分：不要重做已经成功的工作，只补剩下的。如果是长命令导致的，改用 run_in_background 起任务、短轮询取结果，别再在单个 Bash 里 sleep 等待。');
+  return parts.join('\n');
+}
 
 // ---- 模块级 pipeline 组件（惰性初始化） ----
 
@@ -180,10 +213,17 @@ export async function runSession(
     messages: queryMessages,
     signal: runHandle.signal,
     // 软预算：每 25 轮一次自检，模型自己决定收尾还是继续（最多续 3 次 → 上限 100 轮）。
-    // 同时给了硬护栏：重复调用 + 输出不变连续 6 轮 → 强停；墙钟 45 分钟 → 强停。
+    // 硬护栏分三道，各管一类问题（详见 Plan/20261126-1005-wait-vs-think-budget/plan.md）：
+    //   llmMsBudget  45min —— 只累计 LLM 调用耗时（真花钱的部分）
+    //   tokenBudget  3M    —— 唯一能精确计费的度量
+    //   totalMsBudget 4h   —— 绝对墙钟，含工具等待，只防过夜空转；到点连正在跑的工具一起掐
+    // 改前是一个 45min 墙钟管全部：装 VM / 下载镜像 / 大项目编译这类「时间全花在等待上」的
+    // 正常任务会被当成失控杀掉（实测 2742s/27 轮里约 40 分钟是 QEMU 装 alpine 的物理等待）。
     maxRounds: 25,
     maxExtensions: 3,
-    wallClockMs: 45 * 60_000,
+    llmMsBudget: 45 * 60_000,
+    tokenBudget: 3_000_000,
+    totalMsBudget: 4 * 3600_000,
     noProgressWarn: 3,
     noProgressStop: 6,
     onTurnComplete: (_msgs, tc) => { session.toolCount += tc; },
@@ -236,6 +276,21 @@ export async function runSession(
       inputTokens: loopResult.inputTokens,
       outputTokens: loopResult.outputTokens,
     };
+  }
+
+  // ★ 撞预算护栏后的软着陆。
+  // blocked / max_rounds 属于 committed（会落盘/压缩/反思），但**不给模型交代**的话，
+  // 它下一轮只会看到正常的工具结果流，于是按原计划从头再来一遍。
+  // 20261124 那次 2742s/27 轮，最后被拦时的收尾就是这种情况：任务没丢，但要重做。
+  if (loopResult.status === 'blocked' || loopResult.status === 'max_rounds') {
+    const runningNow = [...engine.team.values()]
+      .filter(m => m.status === 'running')
+      .map(m => ({ id: m.id, subject: m.subject }));
+    session.addMessage({
+      role: 'user',
+      content: checkpointNotice(loopResult, runningNow),
+    });
+    session.save();
   }
 
   // Post-loop guard: 等后台 Agent 跑完，flush 信号通知

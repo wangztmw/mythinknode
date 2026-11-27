@@ -17,6 +17,12 @@ export interface LoopResult {
   extensions?: number;
   inputTokens: number;
   outputTokens: number;
+  /** 累计 LLM 调用耗时 ms（本次运行内所有轮之和）。只用于归因，不落盘。 */
+  llmMs?: number;
+  /** 累计工具执行耗时 ms（各 call 耗时之和，并行时会重复计，仅作归因参考） */
+  toolMs?: number;
+  /** 单次耗时 ≥60s 的工具调用（最多保留最慢 3 个），撞警戒线时用它回答「时间去哪了」 */
+  slowestTools?: Array<{ name: string; ms: number }>;
 }
 
 export interface AgentLoopParams {
@@ -27,9 +33,20 @@ export interface AgentLoopParams {
   maxExtensions?: number;
   /** 绝对上限（轮），默认 maxRounds * (1 + maxExtensions) */
   hardRounds?: number;
-  /** 墙钟上限 ms，0 = 关闭。默认 45 分钟 */
-  wallClockMs?: number;
-  /** token 预算（in+out），0 = 关闭。默认关闭 */
+  /**
+   * 模型时间预算 ms：**只累计 LLM 调用耗时，工具等待不计**。0 = 关闭。默认 45 分钟。
+   *
+   * 为什么不能用一个墙钟管到底：一次真实会话在 2742s / 27 轮后被拦，其中约 40 分钟是
+   * QEMU 里装系统的物理等待（`Bash` 内部 `sleep 40~45` 轮询），模型真正生成的时间只有几分钟。
+   * 墙钟无法区分「模型在烧时间」与「模型在等 IO」，于是把正常任务杀了。
+   */
+  llmMsBudget?: number;
+  /**
+   * 绝对墙钟上限 ms（含工具等待）。到点不再发起新轮，**并中断正在跑的工具**
+   * （否则溢出量可以是一个 Bash 的上限 600s）。只用于防「挂了过夜空转」。0 = 关闭。默认 4 小时。
+   */
+  totalMsBudget?: number;
+  /** token 预算（in+out），0 = 关闭。默认关闭。这是唯一能真正衡量成本的护栏。 */
   tokenBudget?: number;
   /** 连续相同工具调用+相同输出达到该轮数 → 提醒模型（默认 3） */
   noProgressWarn?: number;
@@ -114,6 +131,35 @@ function noProgressNotice(streak: number, calls: Array<{ name: string }>): strin
     + `narrower scope), or stop and report what is blocking you.`;
 }
 
+/**
+ * 撞时间护栏时的归因文案。**必须回答「时间去哪了」**——
+ * 否则事后只能翻上百条消息反推（20261124 那次 2742s/27 轮就是这么查的）。
+ *
+ * 关键区分：`llmMs` 是真花钱的模型时间，`toolMs` 是纯等待。
+ * 两者写在同一个 reason 里，读者一眼就能判断这次是真烧了钱还是在等 IO。
+ */
+function formatBudgetReason(
+  kind: 'llm-time' | 'total-time',
+  d: {
+    llmMs: number; toolMs: number; elapsedMs: number; budgetMs: number; rounds: number;
+    slowest: Array<{ name: string; ms: number }>;
+  },
+): string {
+  // 小于 10s 保留一位小数：真实预算都是分钟级，但测试与短预算下「0s > 0s」会让人看不懂
+  const s = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
+  const head = kind === 'llm-time'
+    ? `llm-time budget exceeded (${s(d.llmMs)} of model time > ${s(d.budgetMs)} budget)`
+    : `total wall-clock budget exceeded (${s(d.elapsedMs)} elapsed > ${s(d.budgetMs)} budget)`;
+  const breakdown = `${d.rounds} rounds | ${s(d.llmMs)} in model calls, ${s(d.toolMs)} waiting in tools`;
+  const slow = d.slowest.length > 0
+    ? ` | slowest: ${d.slowest.map(t => `${t.name} ${s(t.ms)}`).join(', ')}`
+    : '';
+  const hint = kind === 'llm-time'
+    ? ' Model time is real spend — stop retrying the same failure and shrink the context.'
+    : ' Wall time included tool waiting — run long commands with run_in_background and poll briefly.';
+  return `${head} — ${breakdown}${slow}.${hint}`;
+}
+
 interface ToolExecResult {
   calls: Array<{ name: string; id: string; input: Record<string, unknown>; output: string }>;
   /** 执行过程中发生过用户中断（工具被哨兵提前结束） */
@@ -132,8 +178,8 @@ async function executeTools(
   const toolMap = engine.toolMap;
   const toolContext = engine.toolContext;
   const TOOL_TIMEOUT_MS = 30_000;
-  /** 工具因用户中断而未执行完成时的填充文本 */
-  const INTERRUPTED_TOOL_OUTPUT = '[interrupted] 该工具调用因用户中断而未完成，结果不可用。';
+  /** 工具因中断而未执行完成时的填充文本（两种来源：用户 Esc / 预算天花板，故文案不写死用户） */
+  const INTERRUPTED_TOOL_OUTPUT = '[interrupted] 该工具调用被中断（用户中断或预算耗尽），结果不可用。';
   let interruptedDuringTools = false;
 
   /** 中断哨兵：让每个工具都能被 signal 提前结束，而不是干等到 30s 超时 */
@@ -148,7 +194,8 @@ async function executeTools(
     }, { once: true });
   });
 
-  const executeOne = async (b: any) => {
+  /** 真正执行一个工具（多个提前返回点，故计时放在包装器里统一做） */
+  const runOne = async (b: any) => {
     const tool = toolMap.get(b.name!);
     let output = '';
     let timedOut = false;
@@ -220,6 +267,16 @@ async function executeTools(
     return { name: b.name!, id: b.id!, input: b.input || {}, output };
   };
 
+  /**
+   * 计时包装：给每条 call 记 `_ms`。
+   * 有了它，撞时间护栏时才能回答「哪个工具吃掉了墙钟」，而不是只知道总数。
+   */
+  const executeOne = async (b: any) => {
+    const t0 = Date.now();
+    const r = await runOne(b);
+    return { ...r, _ms: Date.now() - t0 };
+  };
+
   // 工具名立刻出字 + 心跳时间
   if (toolUses.length === 0) return { calls: [], interrupted: !!signal?.aborted };
   const toolNames = toolUses.map((b: any) => b.name!).join(', ');
@@ -273,7 +330,12 @@ export async function agentLoop(
   // ---- 预算与护栏 ----
   const maxExtensions = params.maxExtensions ?? 3;
   const hardRounds = params.hardRounds ?? maxRounds * (1 + maxExtensions);
-  const wallClockMs = params.wallClockMs ?? 45 * 60_000;
+  // 三道互不重叠的度量，各自拦一类问题：
+  //   llmMsBudget  → 模型真在生成（花钱）       —— 工具等待不计入
+  //   tokenBudget  → 真·成本（可精确计费）
+  //   totalMsBudget→ 绝对墙钟（防过夜空转），到点连正在跑的工具一起掐
+  const llmMsBudget = params.llmMsBudget ?? 45 * 60_000;
+  const totalMsBudget = params.totalMsBudget ?? 4 * 3600_000;
   const tokenBudget = params.tokenBudget ?? 0;
   const noProgressWarn = params.noProgressWarn ?? 3;
   const noProgressStop = params.noProgressStop ?? 6;
@@ -284,10 +346,37 @@ export async function agentLoop(
   let round = 0;             // 全局轮序号
   let prevFp = '';
   let streak = 0;            // 连续相同指纹的轮数
+  /** 累计模型耗时（进预算） */
+  let llmMs = 0;
+  /** 累计工具耗时（只记账，不进预算 —— 等待不花钱） */
+  let toolMs = 0;
+  /** 单次 ≥60s 的工具调用，最多留最慢 3 个 */
+  const slowest: Array<{ name: string; ms: number }> = [];
 
-  const done = (status: LoopResult['status'], text: string, extra?: Partial<LoopResult>): LoopResult => ({
-    status, text, roundCount: round + 1, extensions, inputTokens, outputTokens, ...extra,
-  });
+  // ---- 绝对天花板：到点主动中断正在跑的工具 ----
+  // 只在轮间检查是不够的：最后一轮里启动的命令可以再跑满 600s，
+  // 那 42s 的溢出（2742-2700）就是这么来的。用 signal 把溢出压到一次 LLM 调用内。
+  const budgetCtrl = new AbortController();
+  const budgetTimer = totalMsBudget > 0
+    ? setTimeout(() => budgetCtrl.abort(), totalMsBudget)
+    : undefined;
+  // 不因这个定时器吊住进程（CLI 退出时不该等 4 小时）
+  budgetTimer?.unref?.();
+  // 只中断工具，不中断 LLM：LLM 有自己的 120s/600s 上限，且中断它会变成 killed（不落盘不压缩）
+  const toolSignal = abortSignal
+    ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([abortSignal, budgetCtrl.signal]) : abortSignal)
+    : budgetCtrl.signal;
+  /** 这次中断是预算造成的（而不是用户按了 Esc） */
+  const budgetAborted = () => budgetCtrl.signal.aborted && !abortSignal?.aborted;
+
+  // 所有出口都走 done()，所以清理只需放在这里，不必给整个循环套 try/finally
+  const done = (status: LoopResult['status'], text: string, extra?: Partial<LoopResult>): LoopResult => {
+    if (budgetTimer) clearTimeout(budgetTimer);
+    return {
+      status, text, roundCount: round + 1, extensions, inputTokens, outputTokens,
+      llmMs, toolMs, slowestTools: slowest.slice(), ...extra,
+    };
+  };
 
   for (;;) {
     // ---- 用户中断：优先于所有预算/护栏判定 ----
@@ -299,14 +388,27 @@ export async function agentLoop(
     if (round >= hardRounds) {
       return done('max_rounds', `(round budget exhausted: ${round} rounds, ${extensions} extension(s))`, { roundCount: round });
     }
-    // ---- 成本护栏 ----
-    if (wallClockMs > 0 && Date.now() - startedAt > wallClockMs) {
-      const reason = `wall-clock budget exceeded (${Math.round((Date.now() - startedAt) / 1000)}s after ${round} rounds)`;
+    // ---- 成本护栏 1：模型时间（真花钱的部分）----
+    if (llmMsBudget > 0 && llmMs > llmMsBudget) {
+      const reason = formatBudgetReason('llm-time', {
+        llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: llmMsBudget, rounds: round, slowest,
+      });
       onComplete?.('(blocked)');
       return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, roundCount: round });
     }
+    // ---- 成本护栏 2：token（唯一能精确计费的度量）----
     if (tokenBudget > 0 && inputTokens + outputTokens > tokenBudget) {
       const reason = `token budget exceeded (${inputTokens + outputTokens} > ${tokenBudget} after ${round} rounds)`;
+      onComplete?.('(blocked)');
+      return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, roundCount: round });
+    }
+    // ---- 成本护栏 3：绝对墙钟（含工具等待，只防过夜空转）----
+    // 用 signal 而非纯时间戳：定时器可能已经在中途掐断过一个工具，
+    // 此后的所有轮次都应立刻收工，而不是继续开新轮。
+    if (totalMsBudget > 0 && (budgetCtrl.signal.aborted || Date.now() - startedAt > totalMsBudget)) {
+      const reason = formatBudgetReason('total-time', {
+        llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: totalMsBudget, rounds: round, slowest,
+      });
       onComplete?.('(blocked)');
       return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, roundCount: round });
     }
@@ -366,6 +468,8 @@ export async function agentLoop(
       } finally { /* 定时器已删除，无需清理 */ }
 
       const elapsedMs = Date.now() - thinkStart;
+      // ★ 唯一进预算的时间：模型自己在生成。工具等待另有 totalMsBudget 兜底，不进这里。
+      llmMs += elapsedMs;
       const toolCount = (response.content as Array<{ type: string }>).filter(b => b.type === 'tool_use').length;
       // thinking_end 只携带「这一段花了多久 + 产出几个工具」这一条不可从快照推出的历史事实。
       if (!silent) engine.emit({ type: 'thinking_end', label: phase, elapsedMs, toolCount, time: Date.now() });
@@ -419,13 +523,34 @@ export async function agentLoop(
       }
 
       const exec = await executeTools(engine, response,
-        (n, s, o, f) => updateStats?.(n, s, o, f || feedback || undefined), serialTools, silent, abortSignal);
+        (n, s, o, f) => updateStats?.(n, s, o, f || feedback || undefined), serialTools, silent, toolSignal);
       const toolResults = exec.calls;
       // ★ 先 pushResults 再判断中断：tool_use 已经在上面 push 过了，
       // 若直接 return 不补 tool_result，会话就会留下悬空 tool_use → 下次请求永久 400。
       pushResults(messages, engine, toolResults);
 
-      // ---- 用户中断：工具结果已补齐配对，可以安全结束整轮 ----
+      // ---- 工具耗时归因：只记账，不进预算 ----
+      for (const c of toolResults as Array<{ name: string; _ms?: number }>) {
+        const ms = c._ms ?? 0;
+        toolMs += ms;
+        if (ms >= 60_000) {
+          slowest.push({ name: c.name, ms });
+          slowest.sort((a, b) => b.ms - a.ms);
+          if (slowest.length > 3) slowest.length = 3;
+        }
+      }
+
+      // ---- 中断收尾：**先分清是谁中断的** ----
+      // 预算掐断 ≠ 用户按 Esc。前者是可续跑的正常收尾（blocked → 落盘/压缩/反思 + CHECKPOINT），
+      // 后者才该走 killed（消息流不完整，不压缩）。混为一谈会让「装 VM 装到 4 小时」这类
+      // 任务被当成「用户中止」，白白丢掉压缩与交代。
+      if (budgetAborted()) {
+        const reason = formatBudgetReason('total-time', {
+          llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: totalMsBudget, rounds: round, slowest,
+        });
+        onComplete?.('(blocked)');
+        return done('blocked', `(blocked: ${reason})`, { blockedReason: reason });
+      }
       if (exec.interrupted || abortSignal?.aborted) {
         onComplete?.('(interrupted)');
         return done('killed', INTERRUPTED_TEXT);

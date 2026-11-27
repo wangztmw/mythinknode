@@ -1,5 +1,26 @@
 # Changelog
 
+## 未发布
+
+修复：
+
+- **正常任务被「墙钟预算」误杀** —— 报错原文：`(blocked: wall-clock budget exceeded (2742s after 27 rounds))`。该次会话 27 轮、平均 101 秒/轮，其中约 40 分钟是 QEMU 里装 Alpine 的物理等待（模型自己在 `Bash` 里 `sleep 40~45` 轮询 `setup-disk`，并自批了 7–9 分钟 timeout），真正的模型生成时间只有几分钟。**没有一分钱被浪费，任务纯粹是「慢」。**
+  - 根因：`agentLoop` 用**一个** `Date.now() - startedAt` 同时管三件事——模型生成成本、工具等待时长、用户是否在旁边。它无法区分「模型在烧时间」与「模型在等 IO」，于是装 VM / 下载镜像 / 大项目编译这类时间全在等待上的任务会被当成失控杀掉。而唯一真能量成本的 `tokenBudget` 在 `session_loop.ts` 里从来没传过，`?? 0` 恒为 0 → 一直处于关闭状态。堵死了退路。
+  - 改为**三道互不重叠的度量**（`wallClockMs` 删除）：
+    - `llmMsBudget`（45 分钟，**只累计 `llm.chat()` 耗时**）—— 模型真在生成才计时，工具等待不计
+    - `tokenBudget`（3,000,000/turn，**首次接线**）—— 唯一能精确计费的度量
+    - `totalMsBudget`（4 小时，含工具等待）—— 只防「挂了过夜空转」
+  - 天花板**能中断执行中的动作**：`AbortController` + `setTimeout(totalMsBudget)`，与用户中断合成 `AbortSignal.any([user, budget])` 下传工具层。改前判据只在轮与轮之间检查，跑在中间那一轮拦不住 —— `2742 - 2700 = 42s` 的溢出就是最后一轮的尾巴，理论最坏可溢出整个 Bash 上限（600s）。
+  - 预算中断与用户中断**分开收尾**：前者判 `blocked`（可续跑，照常落盘/压缩/反思），后者才判 `killed`（消息流不完整，不压缩）。混为一谈会让长任务被当成「用户中止」，白丢压缩与交代。
+  - `blockedReason` 自带归因，直接回答「时间去哪了」：
+    `llm-time budget exceeded (2712s of model time > 2700s budget) — 27 rounds | 2712s in model calls, 480s waiting in tools | slowest: Bash 420s.`
+- **撞护栏后不给模型交代** —— `blocked` / `max_rounds` 属于 committed（会落盘/压缩/反思），但改前消息流里一个字都没有说明「为什么停」，模型下一轮只会看到正常的工具结果流，于是按原计划从头再来一遍（已经装 40 分钟的系统会重装）。新增 `[CHECKPOINT]` user 消息：停因 + 已完成轮数 + 耗时构成（模型/工具/tokens）+ 最慢工具 + 后台仍在跑的任务 id + 「不要重做已成功的工作」。
+
+新增：
+
+- `LoopResult` 增加 `llmMs` / `toolMs` / `slowestTools`（≥60s 的工具调用，最多留最慢 3 个），供归因使用。全部为可选字段、不落盘。
+- 工具调用计时包装（每条 call 记 `_ms`），撞时间护栏时能指出是哪个工具吃掉了墙钟。
+
 ## 1.4.1 (2026-11-14)
 
 修复：
