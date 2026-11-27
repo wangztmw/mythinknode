@@ -4,6 +4,25 @@
 
 修复：
 
+- **`wait_any` 从来没有真正等待过** —— 模型等不到子 Agent 就退回 `Bash: sleep 90; ls -la` 轮询，sleep 吃掉主 Agent 的轮数与时间。两个独立故障叠加：
+  - **键名不匹配**：`query_loop` 的外层 30s 护栏只认 `timeout`（Bash 用的键），而 `Agent` 声明的是 `timeout_ms` → `declared` 恒为 0 → 传 120000/180000/240000 **一律 30 秒被掐**。而且文案还撒谎说 `still running`（工具其实早返回了），模型据此判断"再等等"，于是转向 sleep。
+  - **`team` 只增不删**：`engine.team` 是进程级单例，全仓只有 `team.set`，没有 `clear`/`delete`。只要历史上跑过任何一个子 Agent，`wait_any` 就**永远秒返回那个旧 agent**，从不真正等待。
+  - 改：外层哨兵两个键名都认（`declared` 加 1.8M 上限，与 `wait_any` 内部一致）；`:241/:262` 两处文案改用实际 `callTimeout`；`MemberState` 加 `consumed` 标记，`wait_any` 只认 `!consumed` 的终态成员，返回时置位；`completeMember` 重置 `consumed`（否则 `check` 一个运行中成员会把结果永久吞掉）。
+- **`member.status` 从不为 `'running'`** —— 全仓 `status = 'running'` 零命中，`createAgentMember` 建出 `pending` 后直接跳 `completed`，中间态不存在。三处后果：
+  - 状态行显示 `?`（`fmtMember` 的图标映射里没有 `pending`）、进度永远不显示；
+  - `session_loop` 的 post-loop guard（`runningAfter` 恒空）是死代码 —— 但它若真被执行，会先 `sleep` 最多 **120 秒**，再跑一个 `maxRounds: 8` 且**不带任何预算**的 `agentLoop`（等于隐形第二主循环），且 `done` 会捞出全部历史成员一次性注入几十条噪音；
+  - `direct` 要求 `status === 'running'` → **`direct` 从未成功过一次**，而 `SUB_AGENT_PROMPT` 里反复教模型「Blocked Agent → check → direct to redirect」。
+  - 改：spawn 时置 `running`（后台/同步两条路径）；**整段删除** post-loop guard（后台结果走 `onNotify` → `pendingNotifications` → 下一轮 `flushNotifications`）；`direct` 放开到 `running`/`blocked`/`pending`，`blocked` 成员收到指令后重新激活；`preRoundCheck` 调换顺序（**指令优先于 blocked 检查**，否则注入的指令永远读不到）。
+- **子 Agent 的 token / 耗时全部丢弃** —— `LoopResult` 里 `llmMs`/`toolMs`/`roundCount`/`tokenIn`/`tokenOut` 都有，没人接住。`fmtMember` 只显示一个墙钟秒数，**和主 Agent 改之前犯的是同一个错**（墙钟 480s 里可能 440s 都在等）。
+  - 改：`MemberState` 加 `metrics`（`llmMs`/`toolMs`/`tokenIn`/`tokenOut`/`rounds`/`exitReason`），6 个退出点（含两个 `catch`）统一记账；显示改为 `llm 18s / wait 42s, round 4/10, 12k+3k tok, exit=success`。**仅观测，不参与预算判定**（预算联动需要先有分布数据）。
+- **后台 bash 任务的三个坑** —— 成员停在 `pending`（`wait_any` 的 "N still running" 对它永远数 0）；`child` 没有 `on('error')`，spawn 失败时 `close` 不触发 → 永久 `running`；`kill` 只 `abort()` 一个没人监听的 signal，进程成孤儿继续跑，且 `close` 晚到会把 `killed` 覆盖成 `completed`（诈尸）。
+- 顺带修掉 `fmtMember` 的三个撒谎点：`bash` 成员显示 `round 0/10`（它没有轮的概念）、`Round: x/10` 分母硬编码（改配置不跟着变）、`notified` 是只写不读的死字段（已删）。
+
+新增：
+
+- `test/test-agent-coord.mjs`（54 断言）。核心是三条**反例** —— 已 `consumed` 的历史成员不能再被 `wait_any` 报一次、`check` 运行中成员不能置 `consumed`、`direct` 对 `blocked` 成员必须生效。只测正例的话，一个"永远返回最新成员"的错误实现也能全绿。
+- `AgentEngine` 导出 `SUB_MAX_ROUNDS`，替换 `AgentTool` 里的字面量 `10`。
+
 - **正常任务被「墙钟预算」误杀** —— 报错原文：`(blocked: wall-clock budget exceeded (2742s after 27 rounds))`。该次会话 27 轮、平均 101 秒/轮，其中约 40 分钟是 QEMU 里装 Alpine 的物理等待（模型自己在 `Bash` 里 `sleep 40~45` 轮询 `setup-disk`，并自批了 7–9 分钟 timeout），真正的模型生成时间只有几分钟。**没有一分钱被浪费，任务纯粹是「慢」。**
   - 根因：`agentLoop` 用**一个** `Date.now() - startedAt` 同时管三件事——模型生成成本、工具等待时长、用户是否在旁边。它无法区分「模型在烧时间」与「模型在等 IO」，于是装 VM / 下载镜像 / 大项目编译这类时间全在等待上的任务会被当成失控杀掉。而唯一真能量成本的 `tokenBudget` 在 `session_loop.ts` 里从来没传过，`?? 0` 恒为 0 → 一直处于关闭状态。堵死了退路。
   - 改为**三道互不重叠的度量**（`wallClockMs` 删除）：
