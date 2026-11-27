@@ -270,9 +270,14 @@ console.log('\n=== 5. 结构：接线正确 ===\n');
   assert('中断后落盘', /session\.save\(\)/.test(sl));
   // ⚠️ 注意 code() 会剥注释：不能用 'Post-loop guard' 这种只在注释里出现的字符串做锚点，
   // 否则 indexOf 返回 -1，断言恒为 false（这里踩过一次）。
-  assert('中断后跳过后台 Agent 等待（在 runningAfter 之前提前 return）',
-    sl.indexOf('if (interrupted)') !== -1
-    && sl.indexOf('if (interrupted)') < sl.indexOf('const runningAfter'), '锚点缺失');
+  //
+  // 2026-11-27（agent-coord-bugs B3b）：旧的 post-loop guard 已整段删除 ——
+  // 它会在轮尾 sleep 最多 120s 再跑一个不带任何预算的 maxRounds: 8 循环。
+  // 所以不变量从「中断要抢在 guard 之前 return」升级为「根本不存在轮尾阻塞等待」。
+  assert('轮尾不再阻塞等待后台 Agent（post-loop guard 已删）',
+    sl.indexOf('const runningAfter') === -1
+    && !/maxRounds:\s*8/.test(sl), '仍存在 post-loop guard');
+  assert('中断分支仍在（提前 return 跳过后续处理）', sl.indexOf('if (interrupted)') !== -1);
   assert('所有出口都 endRun', (sl.match(/endRun\(runHandle\)/g) ?? []).length >= 2,
     `${(sl.match(/endRun\(runHandle\)/g) ?? []).length} 处`);
 
