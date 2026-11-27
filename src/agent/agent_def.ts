@@ -19,7 +19,6 @@ export interface MemberState {
   startTime: number;
   endTime?: number;
   output?: string;            // 完整输出（不再截断，check 时读）
-  notified: boolean;
   feedback?: string;          // 子Agent 主动反馈
   abortController?: AbortController;
   agentLoop?: {               // 仅 local_agent
@@ -29,7 +28,45 @@ export interface MemberState {
     lastOutput?: string;
   };
   pendingInstruction?: string;
+  /**
+   * wait_any / check 已经读过这个结果 = 主 Agent 已知晓，不再主动汇报。
+   *
+   * 为什么不用「从 team 删掉」：check 要能回读历史报告，删了就翻不到了。
+   * 这里是「读没读过」的标记，不是「存不存在」。
+   *
+   * 置 true 的时机：wait_any 报告了它 / check 读了终态成员。
+   * 置 false 的时机：completeMember（新结果出现 = 还没人读过）。
+   * 纯内存，重启丢失 —— 与 output 同样丢，不新增破口。
+   */
+  consumed?: boolean;
+  /**
+   * 轮数上限。spawn 时写入。
+   *
+   * 为什么不放进 metrics：metrics 只在收尾分支写，运行中恒 undefined，
+   * 而 check 在运行中就要显示 `round 3/10` —— 分母必须此时可得。
+   */
+  maxRounds?: number;
+  /**
+   * 终态统计（仅观测，不参与任何预算判定）。
+   * ⚠️ 只在收尾时写入，运行中恒 undefined —— 别拿它渲染 running 行。
+   */
+  metrics?: {
+    llmMs: number;      // 在算（真花钱的模型时间）
+    toolMs: number;     // 在等
+    tokenIn: number;
+    tokenOut: number;
+    rounds: number;
+    exitReason: string; // success / blocked / max_rounds / crashed / killed
+  };
 }
+
+/**
+ * 子 Agent 的轮数上限。
+ *
+ * 此前是 AgentTool.ts 里的字面量 `maxRounds: 10`，导致 check 的
+ * `Round: ${roundCount}/10` 硬编码分母 —— 改配置时显示不会跟着变。
+ */
+export const SUB_MAX_ROUNDS = 10;
 
 import type { ToolCall, MergedTool, ProgressEvent, ToolPreview } from './progress.js';
 import type { RuntimeState } from './runtime_state.js';
@@ -281,12 +318,13 @@ export class AgentEngine {
   // ---- Agent 状态表操作 ----
 
   /** 创建 Agent 成员 */
-  createAgentMember(subject: string, desc?: string): MemberState {
+  createAgentMember(subject: string, desc?: string, maxRounds: number = SUB_MAX_ROUNDS): MemberState {
     const id = 'a' + Math.random().toString(36).slice(2, 10);
     const member: MemberState = {
       id, type: 'local_agent', status: 'pending', subject,
       startTime: Date.now(),
-      notified: false,
+      consumed: false,
+      maxRounds,
       abortController: new AbortController(),
       agentLoop: { roundCount: 0, toolUseCount: 0 },
     };
@@ -300,7 +338,7 @@ export class AgentEngine {
     const member: MemberState = {
       id, type: 'local_bash', status: 'pending', subject,
       startTime: Date.now(),
-      notified: false,
+      consumed: false,
       abortController: new AbortController(),
     };
     this.team.set(id, member);
@@ -314,6 +352,9 @@ export class AgentEngine {
       m.status = 'completed';
       m.endTime = Date.now();
       m.output = output;  // 存完整文本，不截断
+      // 新结果出现 = 还没人读过。若不清，则 check 一个 running 成员时置的
+      // consumed=true 会让这个结果永远不会被 wait_any 报告（永久吞结果）。
+      m.consumed = false;
     }
   }
 

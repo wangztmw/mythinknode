@@ -90,16 +90,31 @@ export const BashTool = buildTool({
     // 后台执行
     if (run_in_background && ctx.engine) {
       const task = ctx.engine.createBashMember(description || command.slice(0, 80));
+      // 改前成员停在 pending，而 wait_any 的 "N still running" 数的是 running
+      // → 后台 bash 任务永远不被计入，那句计数会撒谎说 0。
+      (task as any).status = 'running';
       const child = spawn('sh', ['-c', command], {
         cwd: process.cwd(),
         stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
+        detached: true,   // 自成进程组，kill 时用 -pid 杀整组
       });
+      // 挂到成员上：Agent(kill) 才能真的杀掉这个子进程（abortController 管不到它）
+      (task as any).child = child;
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
       child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+      // spawn 失败（ENOENT 等）时 'close' 不会触发 → 成员会永久 running。
+      child.on('error', (e: NodeJS.ErrnoException) => {
+        const m = ctx.engine!.team.get(task.id);
+        ctx.engine!.completeMember(task.id, `(spawn failed: ${e.message})`);
+        if (m && m.status !== 'killed') m.status = 'failed';
+        ctx.engine!.onNotify?.(`[Bash "${description || command.slice(0, 60)}" failed to start: ${e.message}]`);
+      });
       child.on('close', code => {
+        const m = ctx.engine!.team.get(task.id);
+        // 已被 kill 的不要被 close 覆盖成 completed（诈尸）
+        if (m && m.status === 'killed') return;
         const out = code === 0 ? stdout || '(no output)' : `Exit ${code}\n${stdout}\n${stderr}`;
         ctx.engine!.completeMember(task.id, out);
         // truncateSafe：命令输出常含 emoji/中文，slice 会切半个代理项

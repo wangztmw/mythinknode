@@ -199,6 +199,9 @@ async function executeTools(
     const tool = toolMap.get(b.name!);
     let output = '';
     let timedOut = false;
+    // 提到 runOne 作用域：下面的 updateStats 文案在 if (tool) 块之外，
+    // 若只在块内用 const 声明，那里引用会 TS2304。
+    let callTimeout = TOOL_TIMEOUT_MS;
     if (signal?.aborted) {
       // 已经被打断：不再发起新工具，直接给一条「未执行」的结果，
       // 保证 tool_use / tool_result 配对完整（否则会话永久 400）。
@@ -227,10 +230,16 @@ async function executeTools(
       // 改前 Bash 默认 120s 但外层 30s 先掐断，用户显式传 timeout: 120000 也没用
       // （而且 execSync 时代 setTimeout 根本不执行，这个护栏是假的）。
       // 现在 Bash 自己会 SIGTERM，外层取 max(30s, 声明值 + 5s) 兜底。
-      const declared = typeof (b.input as { timeout?: unknown })?.timeout === 'number'
-        ? (b.input as { timeout: number }).timeout
-        : 0;
-      const callTimeout = Math.max(TOOL_TIMEOUT_MS, declared > 0 ? declared + 5000 : 0);
+      //
+      // 键名有两个：Bash 用 `timeout`，Agent 用 `timeout_ms`（AgentTool.ts 的 schema）。
+      // 改前只认 `timeout` → Agent 的 timeout_ms 一律落到 0 → wait_any 传 120000/180000
+      // 全部被 30s 掐断，而且文案还撒谎说 "still running"（工具其实早返回了）。
+      const inp = (b.input ?? {}) as { timeout?: unknown; timeout_ms?: unknown };
+      const MAX_DECLARED_MS = 1_800_000;   // 与 AgentTool 内部 wait_any 上限一致
+      const pick = (v: unknown) =>
+        typeof v === 'number' && v > 0 ? Math.min(v, MAX_DECLARED_MS) : 0;
+      const declared = pick(inp.timeout) || pick(inp.timeout_ms);
+      callTimeout = Math.max(TOOL_TIMEOUT_MS, declared > 0 ? declared + 5000 : 0);
       try {
         const r = await Promise.race([
           tool.call(b.input || {}, toolContext),
@@ -238,7 +247,9 @@ async function executeTools(
           interruptPromise,
           new Promise<{ data: string; _timeout: boolean }>((resolve) =>
             setTimeout(() => resolve({
-              data: `(tool "${b.name!}" still running after ${callTimeout / 1000}s — agent will check next round)`,
+              // 诚实文案：截断的是「等待」，不是工具还在跑。改前写 "still running"
+              // 会被模型读成「调用还没结束，再等等」→ 转头去 Bash: sleep 轮询。
+              data: `(tool "${b.name!}" hit the outer ${Math.round(callTimeout / 1000)}s guard — the call is still running in background, results are NOT ready. Do not assume it finished.)`,
               _timeout: true,
             }), callTimeout)
           ),
@@ -259,7 +270,9 @@ async function executeTools(
     if (updateStats) {
       const summary = tool?.getToolUseSummary?.(b.input || {}) || b.name!;
       if (timedOut) {
-        updateStats(b.name!, summary, output, `BLOCKED: ${b.name!} running for ${TOOL_TIMEOUT_MS / 1000}s`);
+        // 这里原先硬编码 TOOL_TIMEOUT_MS/1000（永远写 30s）。工具自己声明的
+        // timeout_ms 生效后实际可能是 125s，写 30s 就是撒谎。
+        updateStats(b.name!, summary, output, `BLOCKED: ${b.name!} running for ${Math.round(callTimeout / 1000)}s`);
       } else {
         updateStats(b.name!, summary, output);
       }

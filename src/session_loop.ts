@@ -293,30 +293,16 @@ export async function runSession(
     session.save();
   }
 
-  // Post-loop guard: 等后台 Agent 跑完，flush 信号通知
-  const runningAfter = [...engine.team.values()].filter(m => m.status === 'running');
-  if (runningAfter.length > 0) {
-    const deadline = Date.now() + 120_000;
-    while (Date.now() < deadline) {
-      const still = [...engine.team.values()].filter(m => m.status === 'running');
-      if (still.length === 0) break;
-      await new Promise(r => setTimeout(r, 500));
-    }
-    session.flushNotifications();
-    const done = [...engine.team.values()].filter(m => m.status !== 'running');
-    if (done.length > 0) {
-      const signals = done.map(m =>
-        `[Agent "${m.subject}" ${m.status}. Use Agent(action='check', taskId='${m.id}').]`
-      ).join('\n');
-      session.addMessage({ role: 'user', content: signals });
-      loopResult = await agentLoop(engine, {
-        messages: session.messages,
-        maxRounds: 8,
-        phaseLabel: () => 'summarizing agent results',
-        preRoundCheck: () => { session.flushNotifications(); return null; },
-      });
-    }
-  }
+  // 后台 Agent 完成后经 engine.onNotify 进入 session.pendingNotifications，
+  // 下一次进入 runSession 时由 flushNotifications() 注入消息流（见本函数开头）。
+  //
+  // 这里**不阻塞等待**。旧实现会在轮尾 sleep 最多 120s，再跑一个 maxRounds: 8 的
+  // agentLoop —— 那个循环不带 llmMsBudget / totalMsBudget / tokenBudget（走默认
+  // 45min / 4h / token 关闭），等于在用户面前偷偷开第二个主循环；而且它的
+  // done = filter(status !== 'running') 会捞出全部历史成员（team 从不清空），
+  // 一次注入几十条 [Agent "..." completed] 噪音，并覆盖 loopResult 让本轮 token 统计失真。
+  //
+  // 想等就 Agent(action='wait_any')，那条路可控、可解释、不偷跑轮次。
 
   // tokenMarkers
   const sessTokens = loopResult.inputTokens + loopResult.outputTokens;
