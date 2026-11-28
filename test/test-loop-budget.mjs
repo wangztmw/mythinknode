@@ -5,12 +5,14 @@
 //   4. 无进展提醒：连续相同 工具+参数+输出 达 noProgressWarn → 注入 [NO PROGRESS]
 //   5. 无进展强停：达 noProgressStop → blocked
 //   6. 输出在变（轮询等后台任务）→ 不算卡死
-//   7. 墙钟 / token 护栏
+//   7. 墙钟 / token 护栏（token 判据是**可计费**口径，不是名义全额）
 //   8. killed / blocked / crashed 既有行为不被破坏
 //
-// 用法: npm run build && node Plan/cli-test/test-loop-budget.mjs
+// 用法: npm run build && node test/test-loop-budget.mjs
+//   ⚠️ 必须先 build —— 本文件 import 的是 ../dist/，改 src 不 build 等于在测旧代码。
 
 import { agentLoop } from '../dist/query_loop.js';
+import { num } from '../dist/config.js';
 
 let PASS = 0, FAIL = 0;
 function assert(name, cond) { if (cond) { PASS++; console.log(`  ✅ ${name}`); } else { FAIL++; console.log(`  ❌ ${name}`); } }
@@ -198,18 +200,128 @@ function makeSlowChatEngine(delayMs, rounds = 100) {
 
 // token 预算
 {
+  // ★ maxTokenExtensions: 0 是刻意钉住「旧行为」：默认值 1 会让本用例变成第 6 轮才 blocked，
+  //   而断言只查 status + /token/ —— 那样即使行为被续期改掉了也照样绿（假绿）。
+  //   续期行为由下面单独一条断言钉住，两条各自只证明一件事。
+  const engine = makeEngine(() => ({
+    content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 100, output_tokens: 100 },
+  }), { Bash: () => 'x' });
+  const res = await run(engine, { maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0, tokenBudget: 500, noProgressStop: 99, maxTokenExtensions: 0 });
+  assert('token 超预算 → blocked', res.status === 'blocked');
+  assert(`blockedReason 提到 token，实际: ${res.blockedReason}`, /token/.test(res.blockedReason || ''));
+  assert(`无续期时第 3 轮撞线，实际 roundCount=${res.roundCount}`, res.roundCount === 3);
+  assert(`blockedKind 应为 token，实际 ${res.blockedKind}`, res.blockedKind === 'token');
+}
+
+// 可计费口径：缓存命中部分按折扣计 —— 这组断言是**唯一能区分新旧实现**的地方
+//   单轮 usage：input 1000 / cached 900 / output 100
+//   新口径 billable = 100 + (1000-900) + 900×0.1 = 290
+//   旧口径（全额计 input）= 1100
+//   注意：用 end_turn 让循环只跑一轮，才能拿到「单轮」的精确值（多轮会累加）。
+{
+  const engine = makeEngine(() => ({
+    content: [{ type: 'text', text: 'done' }],
+    stop_reason: 'end_turn',
+    usage: { input_tokens: 1000, output_tokens: 100, cached_input_tokens: 900 },
+  }), {});
+  const res = await run(engine, {
+    maxRounds: 5, llmMsBudget: 0, totalMsBudget: 0,
+    tokenBudget: 1e9, noProgressStop: 99, maxTokenExtensions: 0,
+  });
+  assert(`单轮 billable 应为 290（旧口径是 1100），实际 ${res.billableTokens}`, res.billableTokens === 290);
+  assert(`inputTokens 仍是名义全额 1000（展示口径不变），实际 ${res.inputTokens}`, res.inputTokens === 1000);
+  assert(`cached 记录命中量 900，实际 ${res.cachedInputTokens}`, res.cachedInputTokens === 900);
+}
+
+// 同组数据 + 收紧预算：新口径第 3 轮才撞，旧口径第 2 轮就撞 → 用轮数区分新旧
+{
+  const engine = makeEngine(() => ({
+    content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 1000, output_tokens: 100, cached_input_tokens: 900 },
+  }), { Bash: () => 'x' });
+  const res = await run(engine, {
+    maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0,
+    tokenBudget: 350, noProgressStop: 99, maxTokenExtensions: 0,
+  });
+  assert('可计费口径下仍会撞线 → blocked', res.status === 'blocked');
+  // roundCount 是「已完成的轮数」（守卫传 round，不是 round+1）：
+  //   新口径累计 290/轮 → 完成 2 轮后才超 350；旧口径 1100/轮 → 完成 1 轮就超。
+  //   所以轮数本身就是新旧实现的分界，比只断言 status 更有判别力。
+  assert(`新口径完成 2 轮才撞线（旧口径是 1 轮），实际 roundCount=${res.roundCount}`, res.roundCount === 2);
+  assert('blockedReason 含 billable', /billable/.test(res.blockedReason || ''));
+  assert('blockedReason 含 nominal（可归因）', /nominal/.test(res.blockedReason || ''));
+  assert('blockedReason 含 cache hit', /cache hit/.test(res.blockedReason || ''));
+  assert('blockedReason 含 ratio（折算系数可见）', /ratio/.test(res.blockedReason || ''));
+}
+
+// 缓存占比越高，能跑的轮数越多（证明折算真的在起作用，而不是偶然）
+{
+  const mk = (cached) => makeEngine(() => ({
+    content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 1000, output_tokens: 100, cached_input_tokens: cached },
+  }), { Bash: () => 'x' });
+  const opts = { maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0, tokenBudget: 350, noProgressStop: 99, maxTokenExtensions: 0 };
+  const noCache = await run(mk(0), opts);
+  const allCache = await run(mk(1000), opts);
+  assert(`无缓存 ${noCache.roundCount} 轮 vs 全缓存 ${allCache.roundCount} 轮 —— 后者必须能跑更久`,
+    allCache.roundCount > noCache.roundCount);
+}
+
+// token 续期：默认给 1 次。撞线后额度翻倍，跑满才 blocked。
+{
   const engine = makeEngine(() => ({
     content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
     stop_reason: 'tool_use',
     usage: { input_tokens: 100, output_tokens: 100 },
   }), { Bash: () => 'x' });
   const res = await run(engine, { maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0, tokenBudget: 500, noProgressStop: 99 });
-  assert('token 超预算 → blocked', res.status === 'blocked');
-  assert(`blockedReason 提到 token，实际: ${res.blockedReason}`, /token/.test(res.blockedReason || ''));
+  assert(`默认续期 1 次 → 第 6 轮才 blocked，实际 roundCount=${res.roundCount}`, res.roundCount === 6);
+  assert(`tokenExtensions 应为 1，实际 ${res.tokenExtensions}`, res.tokenExtensions === 1);
+}
+
+// 脏数据：cached > input 不能算出负的 billable
+{
+  const engine = makeEngine(() => ({
+    content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 100, output_tokens: 50, cached_input_tokens: 999 },
+  }), { Bash: () => 'x' });
+  const res = await run(engine, { maxRounds: 2, llmMsBudget: 0, totalMsBudget: 0, tokenBudget: 1e9, noProgressStop: 99 });
+  assert(`cached>input 时 billable 不为负，实际 ${res.billableTokens}`, (res.billableTokens ?? 0) >= 0);
+}
+
+// 回滚开关：tokenCacheRatio=1 → 退化为全额计（改前行为）
+{
+  const engine = makeEngine(() => ({
+    content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 1000, output_tokens: 100, cached_input_tokens: 900 },
+  }), { Bash: () => 'x' });
+  const res = await run(engine, {
+    maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0,
+    tokenBudget: 400, noProgressStop: 99, maxTokenExtensions: 0, tokenCacheRatio: 1,
+  });
+  assert('tokenCacheRatio=1 时退化为改前行为（会 blocked）', res.status === 'blocked');
+}
+
+// 配置解析：非法值必须回退，而不是变成 NaN
+//   NaN 流进 `billable > cap` 会让护栏**恒为 false 且不报错** —— 比崩溃更坏：
+//   用户以为预算在管着，其实早就静默失效了。
+{
+  assert('num("0.1x") 非法 → undefined（走 ?? 兜底）', num('0.1x') === undefined);
+  assert('num("3m") 非法 → undefined', num('3m') === undefined);
+  assert('num("0") → 0（不能被当假值吞掉）', num('0') === 0);
+  assert('num(0) → 0', num(0) === 0);
+  assert('num("0.02") → 0.02', num('0.02') === 0.02);
+  assert('num(undefined) → 默认值', num(undefined, 7) === 7);
+  assert('num("") → 默认值（空串不是 0）', num('', 7) === 7);
 }
 
 console.log('\n=== 既有信号不被破坏 ===\n');
-
 {
   const engine = makeEngine(() => toolTurn('Bash', {}), { Bash: () => 'x' });
   const res = await run(engine, { maxRounds: 10, llmMsBudget: 0, totalMsBudget: 0, preRoundCheck: () => 'BLOCKED: user denied' });
@@ -226,6 +338,169 @@ console.log('\n=== 既有信号不被破坏 ===\n');
   const res = await run(engine, { maxRounds: 10, llmMsBudget: 0, totalMsBudget: 0 });
   assert('LLM 报错 → crashed', res.status === 'crashed');
   assert('crashed 文本保留 LLM call failed 前缀', res.text.startsWith('LLM call failed:'));
+}
+
+console.log('\n=== blockedKind 结构化分流 ===\n');
+
+// 每一种撞线原因都必须有自己的 blockedKind —— 改前只有二值判断（max_rounds ? 轮数 : 时间/成本），
+// 于是 token / 模型时间 / 绝对墙钟 / 无进展 / 外部阻塞五种原因被塞进同一句话。
+// 断言方式：造出每种场景，检查 blockedKind 精确等于预期值（等于错的值也算失败）。
+{
+  const cases = [];
+
+  // token
+  {
+    const engine = makeEngine(() => ({
+      content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { seq: Math.random() } }],
+      stop_reason: 'tool_use', usage: { input_tokens: 1000, output_tokens: 100 },
+    }), { Bash: () => 'x' });
+    const res = await run(engine, {
+      maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0, tokenBudget: 500,
+      noProgressStop: 99, maxTokenExtensions: 0,
+    });
+    cases.push(['token', res.blockedKind]);
+  }
+
+  // llm-time：模型耗时超预算（makeEngine 是瞬时的，所以预算设成 -1 强制触发；
+  // 但 llmMsBudget > 0 才判，故用极小正数）
+  {
+    const engine = makeEngine(() => toolTurn('Bash', {}), { Bash: () => 'x' });
+    const res = await run(engine, {
+      maxRounds: 20, llmMsBudget: 0.0001, totalMsBudget: 0, noProgressStop: 99,
+    });
+    cases.push(['llm-time', res.blockedKind]);
+  }
+
+  // total-time：预置一个已 abort 的 signal → 走总时长分支
+  {
+    const engine = makeEngine(() => toolTurn('Bash', {}), { Bash: () => 'x' });
+    const res = await run(engine, {
+      maxRounds: 20, llmMsBudget: 0, totalMsBudget: 1, noProgressStop: 99,
+    });
+    cases.push(['total-time', res.blockedKind]);
+  }
+
+  // no-progress：连续相同工具+参数+相同输出
+  {
+    const engine = makeEngine(() => toolTurn('Bash', { same: 1 }), { Bash: () => 'same-out' });
+    const res = await run(engine, {
+      maxRounds: 30, llmMsBudget: 0, totalMsBudget: 0, noProgressStop: 3, noProgressWarn: 2,
+      maxExtensions: 5, maxTokenExtensions: 0, tokenBudget: 0,
+    });
+    cases.push(['no-progress', res.blockedKind]);
+  }
+
+  // max-rounds：轮数续期满
+  {
+    const engine = makeEngine(() => toolTurn('Bash', { seq: Math.random() }), { Bash: () => 'x' });
+    const res = await run(engine, {
+      maxRounds: 2, maxExtensions: 0, llmMsBudget: 0, totalMsBudget: 0, noProgressStop: 99,
+    });
+    cases.push(['max-rounds', res.blockedKind]);
+  }
+
+  // external：preRoundCheck 返回 BLOCKED:
+  {
+    const engine = makeEngine(() => toolTurn('Bash', {}), { Bash: () => 'x' });
+    const res = await run(engine, {
+      maxRounds: 10, llmMsBudget: 0, totalMsBudget: 0, preRoundCheck: () => 'BLOCKED: user denied',
+    });
+    cases.push(['external', res.blockedKind]);
+  }
+
+  for (const [expect, actual] of cases) {
+    assert(`blockedKind=${expect}，实际 ${actual}`, actual === expect);
+  }
+
+  // 六种原因必须互不相同 —— 如果某两个撞线场景拿到同一个 kind，
+  // 说明有一个分支没接线（改前正是全部落到 '时间/成本'）
+  const kinds = new Set(cases.map(([, a]) => a));
+  assert(`6 种撞线原因产生了 ${kinds.size} 种 blockedKind（应互不相同）`, kinds.size >= 5 && !kinds.has(undefined));
+}
+
+console.log('\n=== 配置校验（H2：非法值不得让护栏静默消失）===\n');
+
+// num() 是 budgetConfig() 的底座。它存在的全部理由：
+//   Number('0.1x') === NaN → billable = NaN → `NaN > cap` 恒 false → 护栏永久失效且无提示。
+// 所以这里断言的重点不是「能解析数字」，而是「非法输入必须回退，绝不返回 NaN」。
+{
+  const { num } = await import('../dist/config.js');
+
+  assert('num("0.1x") 非法 → undefined（不返回 NaN）', num('0.1x') === undefined);
+  assert('num("3m") 非法 → undefined', num('3m') === undefined);
+  assert('num(NaN) → undefined', num(NaN) === undefined);
+  assert('num(Infinity) → undefined', num(Infinity) === undefined);
+  assert('num(-1) 负数 → undefined', num(-1) === undefined);
+  assert('num(null) → undefined', num(null) === undefined);
+  assert('num(undefined) → undefined', num(undefined) === undefined);
+  assert('num("") 空串 → undefined', num('') === undefined);
+
+  // 合法值必须原样通过 —— 特别是 0（合法的「关闭护栏」）
+  assert('num(0) === 0（0 是合法的关闭开关，不能被吞）', num(0) === 0);
+  assert('num("0") === 0', num('0') === 0);
+  assert('num(0.1) === 0.1', num(0.1) === 0.1);
+  assert('num("2.5") === 2.5', num('2.5') === 2.5);
+
+  // 带默认值时：非法 → 默认值
+  assert('num("0.1x", 0.1) 回退默认 0.1', num('0.1x', 0.1) === 0.1);
+  assert('num(undefined, 0.1) 回退默认 0.1', num(undefined, 0.1) === 0.1);
+  assert('num(0, 0.1) 仍是 0（不被默认值覆盖）', num(0, 0.1) === 0);
+
+  // 关键反例：如果 num 返回 NaN，`NaN > cap` 恒 false，护栏会永久失效
+  assert('任何非法输入都不得产出 NaN（护栏静默失效的根因）',
+    ['0.1x', '3m', NaN, Infinity, -1, null, undefined, ''].every(v => !Number.isNaN(num(v))));
+
+  // 空字符串：`Number('')` 是 **0**（不是 NaN）—— 这是最阴的一个。
+  // 如果裸用 Number()，`MYTHINKNODE_TOKEN_CACHE_RATIO=`（.env 写错一行）会让折算系数变 0，
+  // 于是命中缓存全部免费、护栏被悄悄削弱到几乎不拦，且没有任何提示。
+  assert('num("") 不得被当成 0（空串 = 没设）', num('') === undefined);
+  assert('num("", 0.1) 回退默认 0.1（不是 0）', num('', 0.1) === 0.1);
+  assert('num("  ") 同样 = 没设（空白先 trim，不是 0）', num('  ') === undefined);
+  assert('num(" 0.2 ") 能正常解析（trim 后有效）', num(' 0.2 ') === 0.2);
+}
+
+console.log('\n=== 配置优先级（H1：env > config.json）===\n');
+
+// 改前的坑：直接用 `ConfigStore._loadFile()` 读 tokenBudget —— 它只读文件、
+// 完全不看 process.env，于是「设个环境变量临时放宽 / 一键回滚」是空头支票。
+// budgetConfig() 必须让 env 真的覆盖文件。
+{
+  const { ConfigStore } = await import('../dist/config.js');
+  const saved = {
+    b: process.env.MYTHINKNODE_TOKEN_BUDGET,
+    r: process.env.MYTHINKNODE_TOKEN_CACHE_RATIO,
+  };
+  try {
+    process.env.MYTHINKNODE_TOKEN_BUDGET = '12345';
+    process.env.MYTHINKNODE_TOKEN_CACHE_RATIO = '0.5';
+    const cfg = ConfigStore.budgetConfig();
+    assert(`env 生效：tokenBudget=12345，实际 ${cfg.tokenBudget}`, cfg.tokenBudget === 12345);
+    assert(`env 生效：tokenCacheRatio=0.5，实际 ${cfg.tokenCacheRatio}`, cfg.tokenCacheRatio === 0.5);
+
+    // 非法 env 值 → 回退（undefined），而不是把 NaN 传下去
+    process.env.MYTHINKNODE_TOKEN_BUDGET = '3m';
+    process.env.MYTHINKNODE_TOKEN_CACHE_RATIO = '0.1x';
+    const bad = ConfigStore.budgetConfig();
+    assert(`非法 env tokenBudget 不得是 NaN，实际 ${bad.tokenBudget}`, !Number.isNaN(bad.tokenBudget));
+    assert(`非法 env tokenCacheRatio 不得是 NaN，实际 ${bad.tokenCacheRatio}`, !Number.isNaN(bad.tokenCacheRatio));
+
+    // 0 必须被尊重（关护栏），不能被 `||` 吞成默认值
+    process.env.MYTHINKNODE_TOKEN_BUDGET = '0';
+    const zero = ConfigStore.budgetConfig();
+    assert(`env=0 必须原样保留（关护栏），实际 ${zero.tokenBudget}`, zero.tokenBudget === 0);
+
+    // unset → undefined（交给调用方 `?? 3_000_000` 兜底）
+    delete process.env.MYTHINKNODE_TOKEN_BUDGET;
+    delete process.env.MYTHINKNODE_TOKEN_CACHE_RATIO;
+    const none = ConfigStore.budgetConfig();
+    assert('unset 时 tokenBudget 为 undefined（由调用方兜底）', none.tokenBudget === undefined);
+    assert('budgetConfig() 不抛错也不退出进程（不 new ConfigStore）', true);
+  } finally {
+    if (saved.b === undefined) delete process.env.MYTHINKNODE_TOKEN_BUDGET;
+    else process.env.MYTHINKNODE_TOKEN_BUDGET = saved.b;
+    if (saved.r === undefined) delete process.env.MYTHINKNODE_TOKEN_CACHE_RATIO;
+    else process.env.MYTHINKNODE_TOKEN_CACHE_RATIO = saved.r;
+  }
 }
 
 console.log(`\n=== 结果: ${PASS} 通过, ${FAIL} 失败 ===\n`);

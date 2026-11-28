@@ -133,7 +133,7 @@ export class ConfigStore {
   private static _dir(): string { return join(homedir(), '.mythinknode'); }
   private static _path(): string { return join(ConfigStore._dir(), 'config.json'); }
 
-  static _loadFile(): { apiKey?: string; model?: string; provider?: string; openaiBase?: string; tavilyApiKey?: string; visionProvider?: string; visionModel?: string; visionThinking?: boolean; localScriptsDir?: string; searchProvider?: SearchProvider; deepseekSearchKey?: string } {
+  static _loadFile(): { apiKey?: string; model?: string; provider?: string; openaiBase?: string; tavilyApiKey?: string; visionProvider?: string; visionModel?: string; visionThinking?: boolean; localScriptsDir?: string; searchProvider?: SearchProvider; deepseekSearchKey?: string; tokenBudget?: number; tokenCacheRatio?: number } {
     try {
       if (!existsSync(ConfigStore._path())) return {};
       const raw = readFileSync(ConfigStore._path(), 'utf-8');
@@ -141,6 +141,51 @@ export class ConfigStore {
       return typeof parsed === 'object' && parsed !== null ? parsed as ReturnType<typeof ConfigStore._loadFile> : {};
     } catch { return {}; }
   }
+
+  /**
+   * token 预算相关配置，**合并 env > config.json**。
+   *
+   * ⚠️ 为什么不直接调 `_loadFile()`：它只读文件、**完全不看 `process.env`**
+   * （见上面 `:136` 的实现）。直接用它，`MYTHINKNODE_TOKEN_BUDGET` 这种
+   * 「临时改一下、出问题能一键回滚」的开关就是空头支票。
+   *
+   * ⚠️ 也不用 `new ConfigStore()`：构造器走 `resolve()`，缺 api key 时
+   * `process.exit(1)` —— 只为读一个预算数字不值得把进程打死。
+   *
+   * 两个字段都允许**非整数/字符串**输入（人们会写 `"3m"`、`"0.1x"`），
+   * 非法值一律回退默认并**不抛错**。这是刻意的：配置写错时护栏必须
+   * 继续按安全值工作，绝不能变成 `NaN > cap` 恒 false 的「静默消失」。
+   */
+  static budgetConfig(): { tokenBudget?: number; tokenCacheRatio?: number } {
+    const f = ConfigStore._loadFile() as { tokenBudget?: unknown; tokenCacheRatio?: unknown };
+    return {
+      // 用 `??` 不能用 `||` —— `tokenBudget: 0` 是合法的「关闭护栏」，
+      // 用 `||` 会把它当假值吞掉、回退到 3M，用户以为关了其实没关。
+      tokenBudget: num(process.env.MYTHINKNODE_TOKEN_BUDGET) ?? num(f.tokenBudget),
+      tokenCacheRatio: num(process.env.MYTHINKNODE_TOKEN_CACHE_RATIO) ?? num(f.tokenCacheRatio),
+    };
+  }
+}
+
+/**
+ * 宽松数字解析：拿得到**有限的非负数**就返回，否则返回 `undefined` 让调用方走 `??` 兜底。
+ *
+ * 与裸 `Number()` 的区别就是这里不产生 `NaN` —— `NaN` 一旦流进比较式
+ * （`billable > cap`）会让整个护栏**恒为 false 且不报错**，是比崩溃更坏的结果。
+ *
+ * 已知取舍：`Number('0x10')` 得 16，是 JS 既有语义，这里保持与 `Number()` 一致，
+ * 不额外禁止（真实配置文件里不可能出现）。
+ *
+ * ⚠️ 字符串**先 trim**：`'  '` 与 `''` 必须同样被当成「没设」。裸 `Number('  ')` 得 0，
+ * 而 0 在这里是个有意义的值（`tokenCacheRatio: 0` = 缓存全免费），
+ * 两者混起来会让「.env 里写了等号没写值」静默把护栏拆掉。
+ */
+export function num(v: unknown, dflt?: number): number | undefined {
+  const s = typeof v === 'string' ? v.trim() : v;
+  if (s === undefined || s === null || s === '') return dflt;
+  const n = typeof s === 'number' ? s : Number(s);
+  if (!Number.isFinite(n) || n < 0) return dflt;
+  return n;
 }
 
 // 向后兼容导出（tools/search/WebSearchTool 等还在用 loadConfig）

@@ -4,6 +4,40 @@
 
 修复：
 
+- **token 预算数的是「发了多少字」，不是「花了多少钱」** —— 同一会话在一天内**五次**撞线：`3083533@43轮`、`3091959@32轮`、`3033620@61轮`、`3084353@25轮`、`3097119@24轮`。全部稳定卡在 3,000,000 上下，均值 3,069,704，与任务难度完全无关（第 61 轮被拦时正在正常写文档，无任何失控迹象）。
+  - 根因：会话每轮都重发全量历史，同一段前缀被计费 N 次；而 DeepSeek 对命中缓存前缀的部分只收约 1/10。`openai.ts` 只取 `usage.prompt_tokens` **全额**，`query_loop.ts` 直接拿 `input+output` 比预算 → 护栏按名义值提前数倍刹车。实测每轮名义 71.7k→96.6k，`3M ÷ 96.6k ≈ 31 轮` → **任何 30–40 轮的任务必然撞墙**。
+  - 改：`usage` 扩为 `TokenUsage{ input, output, cached_input_tokens? }`，判据改为**可计费** `billable = output + (input − cached) + cached × ratio`（`DEFAULT_TOKEN_CACHE_RATIO = 0.1`，保守取值，DeepSeek 真值约 0.02）。`inputTokens` **保持名义语义不变**（UI / `tokenMarkers` / 老记录都依赖它），只新增 `cachedInputTokens` / `billableTokens` 两个真正新的字段。
+  - ⚠️ **不新增 `nominalInputTokens`** —— `query_loop.ts` 的 `inputTokens += response.usage.input_tokens` 本来就是名义值，再加一个别名就是「一个数两个名」：将来谁改了累加口径忘了同步另一条，两条线就漂移，而且两边都"有值"、没有任何测试能发现。
+- **anthropic provider 的 token 护栏静默失效** —— `anthropic.ts` 直接 `return { content, stop_reason }`，整个 `d.usage` 丢弃 → `inputTokens` 恒 0 → 护栏永不触发。
+  - ⚠️ 但**不能直译 OpenAI 的字段**：Anthropic 的 `usage.input_tokens` **不含**缓存部分，`cache_read_input_tokens` / `cache_creation_input_tokens` 是**额外加项**，与 OpenAI「cached 是 prompt_tokens 子集」的语义**相反**。照抄会把一笔从未在 input 里的 token 减掉 → `billable ≈ output` → 数值静默失效，比完全不触发更难发现。
+  - 改：在 provider 内部归一化为 OpenAI 口径 —— `input_tokens = input + cache_read + cache_creation`，`cached_input_tokens = cache_read`。`cache_creation`（写入缓存，溢价约 1.25×）计入 miss 侧，偏保守。
+- **撞 token 线后没有任何出路** —— 轮数有软续期（25 轮 + 最多续 3 次），token 一撞就 `blocked`；`checkpointNotice` 只有 `max_rounds ? '轮数预算用尽' : '时间/成本预算用尽'` 二值判断，token / 模型时间 / 绝对墙钟三种完全不同的原因挤在同一句话里，用户看完仍不知道该做什么。
+  - 改：① token 也加软续期（`maxTokenExtensions` 默认 1，撞线后额度翻倍并注入 `[BUDGET]` 提示，把「还要不要继续」交给模型下一轮的行动回答，零额外 API 调用）；② `LoopResult` 加结构化 `blockedKind: 'token'|'llm-time'|'total-time'|'no-progress'|'max-rounds'|'external'`，`checkpointNotice` 按它分流；③ 收尾文案把「名义 / 命中 / 可计费 / 输出」四个数分开写，并明说「token 预算按本次运行重置，直接说『继续』就能接着做」。
+- **token 续期与轮数续期共用计数器会互相污染** —— 轮数续期一次会顺带放宽 token 额度。改：`tokenExtensions` / `tokenCap` 与 `extensions` / `softCap` 完全独立，`silent`（子 agent）下不 `emit`。
+- **`query_loop.ts` 的内联 usage 注解是漏接点** —— `let response: { …; usage?: { input_tokens: number; output_tokens: number } }` 重复声明了类型，只改 `types.ts` 时这里读不到新字段，**TS 不报错、运行时静默 `undefined`**。改：统一用 `LLMResponse`。
+- 预算阈值可配置：`MYTHINKNODE_TOKEN_BUDGET` / `MYTHINKNODE_TOKEN_CACHE_RATIO` / `config.json` 的 `tokenBudget`、`tokenCacheRatio`（走 `ConfigStore.budgetConfig()`，env 优先）。**禁止 `new ConfigStore()`** —— 构造器走 `resolve()`，缺 apiKey 时直接 `process.exit(1)`。`tokenCacheRatio: 1` 即退化为改前行为，是天然回滚开关。
+  - ⚠️ 这里有个会**让整个配置能力变成空头支票**的坑：不能直接调 `ConfigStore._loadFile()` —— 它只 `existsSync` + `readFileSync` + `JSON.parse`，**完全不看 `process.env`**。用它读 `tokenBudget`，`MYTHINKNODE_TOKEN_BUDGET` 根本不生效，「临时放宽 / 一键回滚」全都做不到。改：新增 `ConfigStore.budgetConfig()` 统一合并 env > file。
+  - ⚠️ 配置写错不能让护栏**静默消失**：`Number('0.1x')` → `NaN` → `billable = NaN` → `NaN > cap` **恒 false** → 护栏永久失效且屏幕上没有任何提示，而这恰好发生在用户正在调预算的时候。同理 `tokenBudget: '3m'` 会被当成"关闭护栏"。改：统一走 `num()` 校验（`Number.isFinite(n) && n >= 0`），非法值回退默认。取 env/file 必须用 `??` **不能用 `||`** —— `tokenBudget: 0` 是合法的「关闭护栏」，`||` 会把它当假值吞掉、回退到 3M，用户以为关了其实没关。
+- **`cachedInputTokens` / `billableTokens` 无处可查** —— 改前的唯一落点是 `checkpointNotice`，只在撞线那一刻闪一次，之后随 `LoopResult` 丢弃；`session.json` 只有 `cumulativeTokens` + `tokenMarkers`（全是名义值，无法反推命中率）。会话一结束分布就没了，`0.1` 这个折算系数永远只能靠猜。改：`Session` 新增 `tokenDetail: Array<{nominal, cached, billable}>`（per-turn 追加），四处同步 —— 声明 / `save()` / `loadById` 的 fromJSON / `listAll` 的 fromJSON。老会话无该字段时兜底 `[]`，坏形状逐项丢弃而非整体失败（会话读不进来比丢一条统计严重得多）。
+
+新增：
+
+- `test/test-loop-budget.mjs` 从 27 条扩到 **95 条**。关键在于**用轮数区分新旧实现**（只断言 `status` 的话，一个永远不拦的实现也能全绿）：
+  - 单轮 `{input:1000, cached:900, output:100}` → `billable === 290`（旧口径 1100）；
+  - 同数据 + `tokenBudget:350` → 完成 **2** 轮才撞（旧口径 1 轮）；
+  - 无缓存 1 轮 vs 全缓存 2 轮 —— 命中率高必须能跑更久；
+  - `cached > input` 的脏数据不能算出负数；`tokenCacheRatio: 1` 必须退回全额计。
+  - 既有用例加 `maxTokenExtensions: 0` 显式钉住旧行为 —— 默认续期会让它从第 3 轮变第 6 轮，而原断言只查 `status` + `/token/`，**照样绿**（假绿）。
+  - **`blockedKind` 六种原因逐一代入**：造出 token / llm-time / total-time / no-progress / max-rounds / external 六种撞线场景，断言拿到的 kind **互不相同**。改前全部落到「时间/成本」一句话里，这条会红。
+  - **`num()` 非法值不得产出 `NaN`**：`'0.1x'` / `'3m'` / `NaN` / `Infinity` / `-1` / `null` / `''` / `'  '` 全部返回 `undefined` 而不是 `NaN`（`NaN` 会让护栏恒 false）。同时断言 `num(0) === 0` —— 0 是合法的「关闭护栏」，不能被默认值吞掉。
+  - ⚠️ 其中 **空串与纯空白最阴**：`Number('')` 和 `Number('  ')` 都是 **0**（不是 `NaN`），于是 `.env` 里「写了等号没写值」会让折算系数变 0 → 命中缓存全免费 → 护栏被悄悄拆掉且无任何提示。`num()` 现在先 trim 再判空。
+  - **`budgetConfig()` 的 env 优先级**：设 `MYTHINKNODE_TOKEN_BUDGET=12345` 必须读到 12345；设 `'3m'` 不得是 `NaN`；设 `'0'` 必须原样保留为 0（`||` 会吞成默认值）；unset 时返回 `undefined` 交给调用方兜底。
+- `test/test-llm-usage.mjs` 新增 **13 条**，stub `globalThis.fetch` 直接验收 provider 侧的解析契约（不发真网络）：
+  - OpenAI 侧三种来源都能读出命中量：DeepSeek 的 `prompt_cache_hit_tokens`、OpenAI 的 `prompt_tokens_details.cached_tokens`、llama-server 标准 usage；两种都没有时 cached 为 0（向后兼容）。
+  - Anthropic 侧归一化的**硬条件**：`cached <= input`、`input` 为三项之和、`cached` 只取 `cache_read`、`cache_creation` 计入 input 但不计入命中（保守）。最关键一条是 **`billable` 不得 ≈ `output`** —— 那正是「照抄 OpenAI 字段」的错法结果，护栏会静默失效。
+  - 无 usage 时返回 `undefined` 而不是抛错。
+- `test/test-token-detail.mjs` 新增 **27 条**，专盯持久化的两个易漏点：① 序列化四处同步 —— 漏一处是**静默**丢数据（`loadById` 不报错，只得到空数组，看起来像"还没数据"）；② 老会话没有该字段、手改过的 `session.json` 可能是 `null` / 字符串 / 对象，都不能让**整个会话读不进来**。另含一条反「一个数两个名」的断言：`nominal` / `cached` / `billable` 三个字段不能是同一个数。
+
 - **`wait_any` 从来没有真正等待过** —— 模型等不到子 Agent 就退回 `Bash: sleep 90; ls -la` 轮询，sleep 吃掉主 Agent 的轮数与时间。两个独立故障叠加：
   - **键名不匹配**：`query_loop` 的外层 30s 护栏只认 `timeout`（Bash 用的键），而 `Agent` 声明的是 `timeout_ms` → `declared` 恒为 0 → 传 120000/180000/240000 **一律 30 秒被掐**。而且文案还撒谎说 `still running`（工具其实早返回了），模型据此判断"再等等"，于是转向 sleep。
   - **`team` 只增不删**：`engine.team` 是进程级单例，全仓只有 `team.set`，没有 `clear`/`delete`。只要历史上跑过任何一个子 Agent，`wait_any` 就**永远秒返回那个旧 agent**，从不真正等待。

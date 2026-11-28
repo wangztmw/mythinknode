@@ -6,6 +6,7 @@
  * 所有 pipeline 组件（MessageProcessor, MessageReminder, NodeMind）都在模块内自管理。
  */
 import { AgentEngine } from './agent/agent_def.js';
+import { ConfigStore } from './config.js';
 import { Session } from './session/session_manage.js';
 import { MessageProcessor } from './session/message-processor.js';
 import { MessageReminder, type RecallResult } from './session/message-reminder.js';
@@ -37,18 +38,46 @@ import type { LoopResult } from './query_loop.js';
 function checkpointNotice(r: LoopResult, running: Array<{ id: string; subject: string }>): string {
   const s = (ms?: number) => `${Math.round((ms ?? 0) / 1000)}s`;
   const parts: string[] = [];
-  const why = r.status === 'max_rounds' ? '轮数预算用尽' : '时间/成本预算用尽';
+  // 按结构化原因分流。改前是二值（max_rounds ? 轮数 : 时间/成本），把 token / 模型时间 /
+  // 绝对墙钟三种性质完全不同的原因塞进同一句话 —— 用户看完仍然不知道自己该做什么。
+  const whyByKind: Record<string, string> = {
+    'token': '成本预算（token）用尽',
+    'llm-time': '模型时间预算用尽',
+    'total-time': '总时长预算用尽',
+    'no-progress': '检测到连续无进展，主动停下',
+    'max-rounds': '轮数预算用尽',
+    'external': '被外部信号拦下',
+  };
+  const why = (r.blockedKind && whyByKind[r.blockedKind])
+    ?? (r.status === 'max_rounds' ? '轮数预算用尽' : '时间/成本预算用尽');
   parts.push(`[CHECKPOINT] ${why}：本次运行在第 ${r.roundCount ?? 0} 轮后主动收工（未崩溃，会话已保存）。`);
   if (r.blockedReason) parts.push(`原因：${r.blockedReason}`);
+  // 四个数分开写，因为它们回答的是四个不同问题：
+  //   名义 input  —— 我发了多少（会被账单的 prompt_tokens 对上）
+  //   其中命中     —— 有多少是重复的旧上下文（命中率低说明每轮都在推进新内容）
+  //   可计费       —— 这次到底按多少钱算（护栏用的就是它）
+  //   输出         —— 模型真正生成的部分
+  const nominal = r.inputTokens ?? 0;
+  const cached = r.cachedInputTokens ?? 0;
+  const billable = r.billableTokens;
+  const hitPct = nominal > 0 ? Math.round((cached / nominal) * 100) : 0;
   parts.push(
-    `本次耗时构成：模型 ${s(r.llmMs)}，工具 ${s(r.toolMs)}，`
-    + `tokens ${(r.inputTokens ?? 0) + (r.outputTokens ?? 0)}。`
+    `本次耗时构成：模型 ${s(r.llmMs)}，工具 ${s(r.toolMs)}。`
+    + `tokens：输入 ${nominal}（缓存命中 ${cached}，${hitPct}%），输出 ${r.outputTokens ?? 0}`
+    + (billable !== undefined ? `，可计费 ${Math.round(billable)}（命中部分按折扣计）` : '')
+    + '。'
     + (r.slowestTools && r.slowestTools.length > 0
       ? `最慢的工具：${r.slowestTools.map(t => `${t.name} ${s(t.ms)}`).join('、')}。`
       : ''),
   );
   if (running.length > 0) {
     parts.push(`后台仍有任务在跑：${running.map(m => `${m.id}（${m.subject}）`).join('、')}。用 Agent(action='check', taskId=...) 取结果，不要重新启动它们。`);
+  }
+  // 针对 token 撞线给出**可操作**的出路。改前撞线后什么都不说，用户只能反复说「继续」
+  // 然后反复再撞（2026-11-27 同一会话四次，43/32/61/25 轮全部卡在 3M）。
+  if (r.blockedKind === 'token') {
+    parts.push('token 预算按「本次运行」重置，所以直接说「继续」就能接着做，不必重开会话。'
+      + '想少花钱：别重复读已经读过的文件、别重做已完成的步骤，并把大输出改成 run_in_background + 短轮询。');
   }
   parts.push('继续之前先看已完成的部分：不要重做已经成功的工作，只补剩下的。如果是长命令导致的，改用 run_in_background 起任务、短轮询取结果，别再在单个 Bash 里 sleep 等待。');
   return parts.join('\n');
@@ -209,20 +238,31 @@ export async function runSession(
   // 中断范围 = 这一整轮（LLM 调用 + 工具执行 + 循环）。
   // handle 在 finally 里 endRun，保证下一轮拿到干净的 signal（未 abort 的新 controller）。
   const runHandle: RunHandle = beginRun();
+  // token 预算的两个口径都允许配置覆盖（env > config.json），且非法值会回退默认。
+  // 走 budgetConfig() 而不是 _loadFile()：后者不看 process.env，用它的话
+  // 「临时设个环境变量试试 / 出问题一键回滚」就是空头支票。
+  const budgetCfg = ConfigStore.budgetConfig();
   let loopResult = await agentLoop(engine, {
     messages: queryMessages,
     signal: runHandle.signal,
     // 软预算：每 25 轮一次自检，模型自己决定收尾还是继续（最多续 3 次 → 上限 100 轮）。
     // 硬护栏分三道，各管一类问题（详见 Plan/20261126-1005-wait-vs-think-budget/plan.md）：
     //   llmMsBudget  45min —— 只累计 LLM 调用耗时（真花钱的部分）
-    //   tokenBudget  3M    —— 唯一能精确计费的度量
+    //   tokenBudget  3M    —— 可计费 token（缓命中部分按 tokenCacheRatio 折算，见下）
     //   totalMsBudget 4h   —— 绝对墙钟，含工具等待，只防过夜空转；到点连正在跑的工具一起掐
     // 改前是一个 45min 墙钟管全部：装 VM / 下载镜像 / 大项目编译这类「时间全花在等待上」的
     // 正常任务会被当成失控杀掉（实测 2742s/27 轮里约 40 分钟是 QEMU 装 alpine 的物理等待）。
+    //
+    // ★ tokenBudget 的判据口径 2026-11-27 修正过：改前数 `input+output` 全额，
+    //   而每轮都重发全量历史、provider 对命中缓存的部分只收约 1/10。
+    //   结果护栏提前数倍刹车且撞线频率与任务难度脱钩（同一会话 43/32/61/25 轮四次卡在 3M）。
+    //   见 Plan/20261127-1641-token-budget-billable/。
     maxRounds: 25,
     maxExtensions: 3,
     llmMsBudget: 45 * 60_000,
-    tokenBudget: 3_000_000,
+    tokenBudget: budgetCfg.tokenBudget ?? 3_000_000,
+    tokenCacheRatio: budgetCfg.tokenCacheRatio,
+    maxTokenExtensions: 1,
     totalMsBudget: 4 * 3600_000,
     noProgressWarn: 3,
     noProgressStop: 6,
@@ -309,6 +349,17 @@ export async function runSession(
   if (sessTokens > 0) {
     session.cumulativeTokens += sessTokens;
     session.tokenMarkers.push(session.cumulativeTokens);
+  }
+  // 可计费口径明细：**只在真正调用过模型时**写一条（sessTokens === 0 说明这一轮
+  // 没发请求，比如被中断或全程命中缓存以外的短路，记 0 会污染命中率分布）。
+  // 这是唯一能让「0.1 这个折算系数该不该调」有据可依的数据 —— 见
+  // Plan/20261127-1641-token-budget-billable/。老会话没有该字段，读侧已兜底。
+  if (sessTokens > 0 && loopResult.billableTokens !== undefined) {
+    session.tokenDetail.push({
+      nominal: loopResult.inputTokens,
+      cached: loopResult.cachedInputTokens ?? 0,
+      billable: Math.round(loopResult.billableTokens),
+    });
   }
 
   // ★ Post-query: NodeMind 反思（在压缩之前！分析原文并维护经验树）

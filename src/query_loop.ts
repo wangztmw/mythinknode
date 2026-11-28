@@ -5,18 +5,38 @@
  */
 import { AgentEngine } from './agent/agent_def.js';
 import type { ProgressEvent, MergedTool } from './agent/progress.js';
-import type { ChatMessage } from './llm/types.js';
+import type { ChatMessage, LLMResponse } from './llm/types.js';
+import { num } from './config.js';
 import { stripLoneSurrogates } from './util/text.js';
 
 export interface LoopResult {
   status: 'success' | 'blocked' | 'killed' | 'crashed' | 'max_rounds';
   text: string;
   blockedReason?: string;
+  /**
+   * 撞护栏的**结构化原因**。`blockedReason` 是人读的字符串，`blockedKind` 是给代码分流用的。
+   * 改前 `session_loop` 只能靠 `status === 'max_rounds' ? … : '时间/成本'` 二值判断，
+   * 把 token / 模型时间 / 绝对墙钟三种完全不同的原因塞进同一句话里。
+   */
+  blockedKind?: 'token' | 'llm-time' | 'total-time' | 'no-progress' | 'max-rounds' | 'external';
   roundCount: number;
   /** 软预算续期次数（撞 maxRounds 后由模型自行决定继续了几次） */
   extensions?: number;
+  /** token 软续期次数（与 extensions 完全独立，不共用计数器） */
+  tokenExtensions?: number;
+  /**
+   * 名义输入的**全额**（每轮重发全量历史，同一前缀会被反复计入）。
+   *
+   * ⚠️ 不要加 `nominalInputTokens` 这类别名：它指的就是本字段。一个值两个名字的失败模式
+   * 是「两条线都"有值"，谁也不报错」—— 将来改累加口径时必然漏同步其中一条，
+   * 而没有任何测试能发现。判预算读 `billableTokens`，展示读本字段。
+   */
   inputTokens: number;
   outputTokens: number;
+  /** 其中命中缓存前缀的部分（OpenAI 口径：是 inputTokens 的子集） */
+  cachedInputTokens?: number;
+  /** 用于判预算的「可计费 token」= output + (input − cached) + cached×ratio */
+  billableTokens?: number;
   /** 累计 LLM 调用耗时 ms（本次运行内所有轮之和）。只用于归因，不落盘。 */
   llmMs?: number;
   /** 累计工具执行耗时 ms（各 call 耗时之和，并行时会重复计，仅作归因参考） */
@@ -46,8 +66,28 @@ export interface AgentLoopParams {
    * （否则溢出量可以是一个 Bash 的上限 600s）。只用于防「挂了过夜空转」。0 = 关闭。默认 4 小时。
    */
   totalMsBudget?: number;
-  /** token 预算（in+out），0 = 关闭。默认关闭。这是唯一能真正衡量成本的护栏。 */
+  /** token 预算（可计费 token），0 = 关闭。默认关闭。这是唯一能真正衡量成本的护栏。 */
   tokenBudget?: number;
+  /**
+   * 缓存命中 token 的计费折算系数，默认 0.1。
+   *
+   * 判据是 `billable = output + (input − cached) + cached × ratio`，**不是**裸的 input+output。
+   * 原因：会话每轮都重发全量历史，同一段前缀被计费 N 次；而 DeepSeek 对命中部分
+   * 按约 1/10 计价。只数全额 → 护栏提前数倍刹车（实测 2026-11-27 同一会话三次撞线，
+   * 43/32/61 轮稳定卡在 3M 名义 token 上，与任务难度无关）。
+   *
+   * 0.1 是**保守**取值（DeepSeek 真值约 0.02），宁可多拦一点也不放过真烧钱的会话。
+   * 设成 1 即退化为改前行为 —— 天然的回滚开关。
+   */
+  tokenCacheRatio?: number;
+  /**
+   * token 撞线后的软续期次数，默认 1。0 = 不续期（撞线即 blocked）。
+   *
+   * 轮数续期给 3 次是因为轮数便宜；token 是真钱，给 3 次等于把护栏变成 4 倍额度。
+   * 续期机制复用轮数那套：注入 [BUDGET] 提示，模型下一轮「调工具 = 继续 / 只出文字 = 收尾」，
+   * 零额外 API 调用。
+   */
+  maxTokenExtensions?: number;
   /** 连续相同工具调用+相同输出达到该轮数 → 提醒模型（默认 3） */
   noProgressWarn?: number;
   /** 连续相同工具调用+相同输出达到该轮数 → 强制停（默认 6） */
@@ -122,6 +162,22 @@ function budgetNotice(round: number, granted: number, hardRounds: number, left: 
     + `- If the task is finished, blocked, or you are going in circles → STOP now: reply with a final text answer and NO tool calls.\n`
     + `- If more rounds are genuinely needed → just make the next tool call.\n`
     + `Each continuation grants ${granted} more rounds; ${left} continuation(s) left, hard stop at ${hardRounds} rounds.`;
+}
+
+/** 缓存命中 token 的默认计费折算系数 —— 保守取值，DeepSeek 真值约 0.02 */
+const DEFAULT_TOKEN_CACHE_RATIO = 0.1;
+
+/**
+ * 撞 token 预算时的续期提示。与 `budgetNotice` 同一机制：
+ * 不弹窗问用户、不额外发请求，把决定权交给模型下一轮的行动。
+ */
+function tokenBudgetNotice(billable: number, cap: number, nominal: number, extensions: number): string {
+  return `[BUDGET] Token budget reached: ${Math.round(billable)} billable of ${Math.round(cap)} `
+    + `(${nominal} nominal input, cache-adjusted). Continuation #${extensions} granted.\n`
+    + `Same rule as round budget — decide by your next action:\n`
+    + `- Task finished, or the remaining work is not worth the cost → reply with a final text answer and NO tool calls.\n`
+    + `- Work genuinely needs more → just make the next tool call.\n`
+    + `If you continue, do not re-read files you already read and do not redo finished steps — that is what made the bill grow.`;
 }
 
 function noProgressNotice(streak: number, calls: Array<{ name: string }>): string {
@@ -336,7 +392,11 @@ export async function agentLoop(
   // ⚠️ 局部别名：下面 preRoundCheck 的返回值也叫 signal（字符串），
   // 直接用 params.signal 会与它 shadow（踩过一次，导致中断检查永远读到 undefined）。
   const abortSignal = params.signal;
+  // 名义输入 / 其中命中缓存 / 输出 —— 三路分开记。
+  // 为什么不只留一个：`inputTokens` 是**名义**值（每轮重发全量历史，同一前缀反复计入），
+  // 它必须保留给 UI / session.tokenMarkers / 老记录解读；判预算只能用 billable。
   let inputTokens = 0;
+  let cachedInputTokens = 0;
   let outputTokens = 0;
   let totalToolCount = 0;
 
@@ -345,17 +405,40 @@ export async function agentLoop(
   const hardRounds = params.hardRounds ?? maxRounds * (1 + maxExtensions);
   // 三道互不重叠的度量，各自拦一类问题：
   //   llmMsBudget  → 模型真在生成（花钱）       —— 工具等待不计入
-  //   tokenBudget  → 真·成本（可精确计费）
+  //   tokenBudget  → 真·成本（可计费 token，命中缓存部分折算）
   //   totalMsBudget→ 绝对墙钟（防过夜空转），到点连正在跑的工具一起掐
   const llmMsBudget = params.llmMsBudget ?? 45 * 60_000;
   const totalMsBudget = params.totalMsBudget ?? 4 * 3600_000;
   const tokenBudget = params.tokenBudget ?? 0;
+  // 折算系数：环境变量 > 参数 > 默认。设成 1 = 退化为「裸名义 token」的改前行为（回滚开关）。
+  //
+  // ⚠️ 校验必须走 num()，不能裸 Number()：`MYTHINKNODE_TOKEN_CACHE_RATIO=`（空字符串，
+  //   .env 里常见的手滑）会被 Number('') 解析成 **0** —— 于是所有命中缓存变成免费，
+  //   护栏被悄悄削弱到几乎不拦，而屏幕上没有任何提示。同理 `'0.1x'` → NaN。
+  //   num() 把空串/NaN/负数一律判为「没设」，回退默认。
+  const tokenCacheRatio = num(process.env.MYTHINKNODE_TOKEN_CACHE_RATIO)
+    ?? params.tokenCacheRatio
+    ?? DEFAULT_TOKEN_CACHE_RATIO;
+  const maxTokenExtensions = params.maxTokenExtensions ?? 1;
   const noProgressWarn = params.noProgressWarn ?? 3;
   const noProgressStop = params.noProgressStop ?? 6;
+
+  /**
+   * 可计费 token —— **唯一**用于判 token 预算的数。
+   * cached 是 input 的子集（OpenAI 口径），所以 miss = input − cached。
+   * Math.max(0, …) 是脏数据防线（provider 返回 cached > input 时不能算出负数）。
+   */
+  const billableTokens = () => outputTokens
+    + Math.max(0, inputTokens - cachedInputTokens)
+    + cachedInputTokens * tokenCacheRatio;
 
   const startedAt = Date.now();
   let softCap = maxRounds;   // 当前这一 grant 的轮数上限
   let extensions = 0;
+  // token 续期：与轮数续期**完全独立**的计数器与上限。
+  // 共用计数器会让「轮数续期一次」顺带放宽 token 额度，两个护栏互相污染。
+  let tokenExtensions = 0;
+  let tokenCap = tokenBudget;
   let round = 0;             // 全局轮序号
   let prevFp = '';
   let streak = 0;            // 连续相同指纹的轮数
@@ -386,7 +469,11 @@ export async function agentLoop(
   const done = (status: LoopResult['status'], text: string, extra?: Partial<LoopResult>): LoopResult => {
     if (budgetTimer) clearTimeout(budgetTimer);
     return {
-      status, text, roundCount: round + 1, extensions, inputTokens, outputTokens,
+      status, text, roundCount: round + 1, extensions, tokenExtensions,
+      // inputTokens 保持「名义全额」语义（改前就是这样，UI / tokenMarkers / 老记录都依赖它）
+      inputTokens, outputTokens,
+      cachedInputTokens,
+      billableTokens: billableTokens(),
       llmMs, toolMs, slowestTools: slowest.slice(), ...extra,
     };
   };
@@ -399,7 +486,8 @@ export async function agentLoop(
     }
     // ---- 绝对上限 ----
     if (round >= hardRounds) {
-      return done('max_rounds', `(round budget exhausted: ${round} rounds, ${extensions} extension(s))`, { roundCount: round });
+      return done('max_rounds', `(round budget exhausted: ${round} rounds, ${extensions} extension(s))`,
+        { roundCount: round, blockedKind: 'max-rounds' });
     }
     // ---- 成本护栏 1：模型时间（真花钱的部分）----
     if (llmMsBudget > 0 && llmMs > llmMsBudget) {
@@ -407,13 +495,34 @@ export async function agentLoop(
         llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: llmMsBudget, rounds: round, slowest,
       });
       onComplete?.('(blocked)');
-      return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, roundCount: round });
+      return done('blocked', `(blocked: ${reason})`,
+        { blockedReason: reason, blockedKind: 'llm-time', roundCount: round });
     }
     // ---- 成本护栏 2：token（唯一能精确计费的度量）----
-    if (tokenBudget > 0 && inputTokens + outputTokens > tokenBudget) {
-      const reason = `token budget exceeded (${inputTokens + outputTokens} > ${tokenBudget} after ${round} rounds)`;
-      onComplete?.('(blocked)');
-      return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, roundCount: round });
+    //
+    // ★ 判据是 **billable**，不是裸的 input+output。改前数全额，等于把「同一段前缀
+    //   被重发 N 次」按 N 次全价计费，而 provider 对命中缓存的部分只收约 1/10。
+    //   后果：护栏提前数倍刹车，且撞线频率与任务难度脱钩（实测 2026-11-27 同一会话
+    //   43/32/61 轮三次撞线，稳定卡在 3M 名义值上）。
+    if (tokenBudget > 0 && billableTokens() > tokenCap) {
+      if (tokenExtensions < maxTokenExtensions) {
+        // 软续期：与轮数续期同一套哲学 —— 把「还要不要继续」交给模型下一轮的行动来回答。
+        tokenExtensions++;
+        tokenCap = tokenBudget * (1 + tokenExtensions);
+        const note = tokenBudgetNotice(billableTokens(), tokenCap, inputTokens, tokenExtensions);
+        messages.push({ role: 'user', content: note });
+        // silent（子 agent）下不向主屏 emit —— 沿用轮数续期的既有约定
+        if (!silent) engine.emit({ type: 'notice', kind: 'budget', text: note });
+        // 不 return：本轮继续跑
+      } else {
+        const pct = inputTokens > 0 ? Math.round((cachedInputTokens / inputTokens) * 100) : 0;
+        const reason = `token budget exceeded (billable ${Math.round(billableTokens())} > ${tokenCap}`
+          + `, nominal ${inputTokens}, cache hit ${pct}%, ratio ${tokenCacheRatio}`
+          + `, after ${round} rounds, ${tokenExtensions} token extension(s))`;
+        onComplete?.('(blocked)');
+        return done('blocked', `(blocked: ${reason})`,
+          { blockedReason: reason, blockedKind: 'token', roundCount: round });
+      }
     }
     // ---- 成本护栏 3：绝对墙钟（含工具等待，只防过夜空转）----
     // 用 signal 而非纯时间戳：定时器可能已经在中途掐断过一个工具，
@@ -423,14 +532,16 @@ export async function agentLoop(
         llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: totalMsBudget, rounds: round, slowest,
       });
       onComplete?.('(blocked)');
-      return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, roundCount: round });
+      return done('blocked', `(blocked: ${reason})`,
+        { blockedReason: reason, blockedKind: 'total-time', roundCount: round });
     }
 
     // ---- 软预算续期：不问模型「要不要继续」，而是把决定权交给它下一轮的行动 ----
     // 调工具 = 选择继续；只出文字（end_turn）= 选择收尾。零额外 API 调用。
     if (round >= softCap) {
       if (extensions >= maxExtensions) {
-        return done('max_rounds', `(max iterations: ${round} rounds, ${extensions} extension(s) used)`, { roundCount: round });
+        return done('max_rounds', `(max iterations: ${round} rounds, ${extensions} extension(s) used)`,
+          { roundCount: round, blockedKind: 'max-rounds' });
       }
       const left = maxExtensions - extensions;
       const note = budgetNotice(round, maxRounds, hardRounds, left);
@@ -447,7 +558,7 @@ export async function agentLoop(
         if (signal.startsWith('BLOCKED:') || signal.startsWith('blocked:')) {
           const reason = signal.replace(/^BLOCKED:\s*/i, '');
           onComplete?.('(blocked)');
-          return done('blocked', `(blocked: ${reason})`, { blockedReason: reason });
+          return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, blockedKind: 'external' });
         }
         if (signal === '(killed)' || signal.startsWith('killed')) {
           onComplete?.('(killed)');
@@ -464,7 +575,10 @@ export async function agentLoop(
 
     onRound?.(round);
 
-    let response: { content: Array<unknown>; stop_reason: string; usage?: { input_tokens: number; output_tokens: number } };
+    // ⚠️ 这里必须用 LLMResponse，不能写内联字面量类型 —— 内联写法不会跟着
+    // `TokenUsage` 加字段而更新，于是 `response.usage.cached_input_tokens` 静默 undefined，
+    // 且 **TS 不报错**（审查 C1 点名的那个漏接点）。
+    let response: LLMResponse;
     try {
       const thinkStart = Date.now();
       const phase = phaseLabel?.(round, messages[messages.length - 1]?.content) ?? 'processing';
@@ -474,9 +588,15 @@ export async function agentLoop(
       try {
         response = await engine.llm.chat(messages, params.systemPrompt || engine.systemPrompt, 384000, abortSignal);
         if (response.usage) {
-          inputTokens += response.usage.input_tokens;
-          outputTokens += response.usage.output_tokens;
-          try { engine.addTokens?.(response.usage.input_tokens, response.usage.output_tokens); } catch { /* 观测失败不影响执行 */ }
+          const u = response.usage;
+          inputTokens += u.input_tokens;
+          // clamp：provider 万一返回 cached > input（脏数据/语义搞错），这里先夹紧，
+          // 保证 `input − cached` 永不为负。billableTokens() 里还有第二道 Math.max。
+          cachedInputTokens += Math.min(Math.max(0, u.cached_input_tokens ?? 0), u.input_tokens);
+          outputTokens += u.output_tokens;
+          // UI 快照只吃**名义值** —— 界面上「本次用了多少 token」应当与 provider 的
+          // prompt_tokens 对得上，不能显示折算后的数（否则用户对不上账单）。
+          try { engine.addTokens?.(u.input_tokens, u.output_tokens); } catch { /* 观测失败不影响执行 */ }
         }
       } finally { /* 定时器已删除，无需清理 */ }
 
@@ -562,7 +682,7 @@ export async function agentLoop(
           llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: totalMsBudget, rounds: round, slowest,
         });
         onComplete?.('(blocked)');
-        return done('blocked', `(blocked: ${reason})`, { blockedReason: reason });
+        return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, blockedKind: 'total-time' });
       }
       if (exec.interrupted || abortSignal?.aborted) {
         onComplete?.('(interrupted)');
@@ -576,7 +696,7 @@ export async function agentLoop(
       if (streak >= noProgressStop) {
         const reason = `no progress: identical tool call(s) and results ${streak} rounds in a row`;
         onComplete?.('(blocked)');
-        return done('blocked', `(blocked: ${reason})`, { blockedReason: reason });
+        return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, blockedKind: 'no-progress' });
       }
       if (streak === noProgressWarn) {
         const note = noProgressNotice(streak, toolResults);

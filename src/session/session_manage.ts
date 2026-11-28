@@ -94,6 +94,18 @@ export class Session {
   toolCount = 0;
   cumulativeTokens = 0;
   tokenMarkers: number[] = [];
+  /**
+   * 每次 runSession 的可计费口径明细（**只增不改**，追加写入）。
+   *
+   * 为什么必须有：`cachedInputTokens` / `billableTokens` 原本只出现在
+   * `checkpointNotice` 里 —— 撞线那一刻闪一次，会话结束就没了。于是
+   * 「缓存命中率到底多少、0.1 这个折算系数该不该调」永远只能靠猜。
+   *
+   * 与 `tokenMarkers` 的分工：`tokenMarkers` 是**累计名义值**（UI 画曲线用），
+   * 这里存**单次明细**（事后算分布用）。两者不可互相派生 —— 名义值丢掉了
+   * 命中量信息，无法反推 billable。
+   */
+  tokenDetail: Array<{ nominal: number; cached: number; billable: number }> = [];
   pendingNotifications: Array<{ role: string; content: string }> = [];
   keywordIndex: Record<string, string[]> = {};
   /** 用户的第一句输入（压缩可能吞掉原消息，单独留一份） */
@@ -163,6 +175,16 @@ export class Session {
         s.toolCount = data.toolCount || 0;
         s.cumulativeTokens = data.cumulativeTokens || 0;
         s.tokenMarkers = Array.isArray(data.tokenMarkers) ? data.tokenMarkers : [];
+        // 老会话没有这个字段（改前不存在）→ 空数组。逐项校验形状：
+        // 手改过的 session.json 里塞进 null / 字符串时不能让整个会话读不进来。
+        s.tokenDetail = Array.isArray(data.tokenDetail)
+          ? data.tokenDetail.filter((d: unknown) => !!d && typeof d === 'object')
+            .map((d: any) => ({
+              nominal: Number(d.nominal) || 0,
+              cached: Number(d.cached) || 0,
+              billable: Number(d.billable) || 0,
+            }))
+          : [];
         s.pendingNotifications = Array.isArray(data.pendingNotifications) ? data.pendingNotifications : [];
         s.keywordIndex = loadKeywords(data.id);
         s.firstUserMessage = typeof data.firstUserMessage === 'string' ? data.firstUserMessage : s.messages.find(isUserIntent)?.content;
@@ -210,6 +232,15 @@ export class Session {
       s.toolCount = data.toolCount || 0;
       s.cumulativeTokens = data.cumulativeTokens || 0;
       s.tokenMarkers = Array.isArray(data.tokenMarkers) ? data.tokenMarkers : [];
+      // 同 180 行：老会话无此字段 → 空数组；坏形状逐项丢弃而不是整会话读不进来
+      s.tokenDetail = Array.isArray(data.tokenDetail)
+        ? data.tokenDetail.filter((d: unknown) => !!d && typeof d === 'object')
+          .map((d: any) => ({
+            nominal: Number(d.nominal) || 0,
+            cached: Number(d.cached) || 0,
+            billable: Number(d.billable) || 0,
+          }))
+        : [];
       s.pendingNotifications = Array.isArray(data.pendingNotifications) ? data.pendingNotifications : [];
       s.keywordIndex = loadKeywords(data.id);
       s.firstUserMessage = typeof data.firstUserMessage === 'string' ? data.firstUserMessage : s.messages.find(isUserIntent)?.content;
@@ -455,6 +486,7 @@ export class Session {
       toolCount: this.toolCount,
       cumulativeTokens: this.cumulativeTokens,
       tokenMarkers: this.tokenMarkers,
+      tokenDetail: this.tokenDetail,
       pendingNotifications: this.pendingNotifications,
       firstUserMessage: this.firstUserMessage,
       baseName: this.baseName,

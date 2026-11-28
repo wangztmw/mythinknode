@@ -118,11 +118,25 @@ export const openaiProvider: LLMProvider = {
         content.push(block);
       }
     }
-    const u = d.usage as Record<string, number> | undefined;
+    // ★ 缓存命中量必须读出来，否则 token 预算量的是「发了多少字」而不是「花了多少钱」。
+    // DeepSeek 用 prompt_cache_hit_tokens；其他 OpenAI 兼容实现用 prompt_tokens_details.cached_tokens。
+    // 两者都没有 → 0（= 全未命中），行为与加这个字段之前一致。
+    // 注意这里声明成结构化类型而不是 Record<string, number>：后者会让
+    // `u.prompt_tokens_details` 的静态类型变成 number，再取 .cached_tokens 就是 TS2352。
+    const u = d.usage as {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      prompt_cache_hit_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+    } | undefined;
     return {
       content,
       stop_reason: (choice.finish_reason as string) === 'tool_calls' ? 'tool_use' : 'end_turn',
-      usage: u ? { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens } : undefined,
+      usage: u ? {
+        input_tokens: u.prompt_tokens ?? 0,
+        output_tokens: u.completion_tokens ?? 0,
+        cached_input_tokens: u.prompt_cache_hit_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0,
+      } : undefined,
     };
   },
 };
