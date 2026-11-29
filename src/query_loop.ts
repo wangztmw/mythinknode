@@ -24,6 +24,8 @@ export interface LoopResult {
   extensions?: number;
   /** token 软续期次数（与 extensions 完全独立，不共用计数器） */
   tokenExtensions?: number;
+  /** 四道预算（轮次/token/模型时间/总时长）的续期次数之和 */
+  budgetExtensions?: number;
   /**
    * 名义输入的**全额**（每轮重发全量历史，同一前缀会被反复计入）。
    *
@@ -88,6 +90,20 @@ export interface AgentLoopParams {
    * 零额外 API 调用。
    */
   maxTokenExtensions?: number;
+  /**
+   * 模型时间撞线后的软续期次数，默认 1（45min → 90min 硬顶）。
+   *
+   * 改前这道是**硬墙**：一到 45min 就 blocked，模型零发言权。但 45min 是纯生成时间
+   * （不含工具等待），一次正常的大改造确实可能超过它 —— 该由模型判断而不是直接杀。
+   */
+  maxLlmMsExtensions?: number;
+  /**
+   * 绝对墙钟撞线后的软续期次数，默认 1（4h → 8h 硬顶）。
+   *
+   * 只给 1 次是因为这道护栏的本职是「防过夜空转」：8 小时已远超任何交互式任务，
+   * 再放宽就失去了「人不在时别让机器跑一整夜」的意义。
+   */
+  maxTotalMsExtensions?: number;
   /** 连续相同工具调用+相同输出达到该轮数 → 提醒模型（默认 3） */
   noProgressWarn?: number;
   /** 连续相同工具调用+相同输出达到该轮数 → 强制停（默认 6） */
@@ -156,28 +172,52 @@ function roundFingerprint(calls: Array<{ name: string; input: Record<string, unk
   return `${calls.length}|${hashStr(callPart)}|${hashStr(outPart)}`;
 }
 
-function budgetNotice(round: number, granted: number, hardRounds: number, left: number): string {
-  return `[BUDGET] You have used ${round} rounds (current grant: ${granted}). `
-    + `Status check — decide for yourself whether continuing is still productive:\n`
-    + `- If the task is finished, blocked, or you are going in circles → STOP now: reply with a final text answer and NO tool calls.\n`
-    + `- If more rounds are genuinely needed → just make the next tool call.\n`
-    + `Each continuation grants ${granted} more rounds; ${left} continuation(s) left, hard stop at ${hardRounds} rounds.`;
-}
-
 /** 缓存命中 token 的默认计费折算系数 —— 保守取值，DeepSeek 真值约 0.02 */
 const DEFAULT_TOKEN_CACHE_RATIO = 0.1;
 
+/** 跨过 70%（可配）时提前告知，让模型有机会压缩范围，而不是突然被逼二选一 */
+const BUDGET_WARN_RATIO = 0.7;
+
+type GuardView = { label: string; used: number; cap: number; ceiling: number; ext: number; maxExt: number; fmt: (v: number) => string };
+
 /**
- * 撞 token 预算时的续期提示。与 `budgetNotice` 同一机制：
- * 不弹窗问用户、不额外发请求，把决定权交给模型下一轮的行动。
+ * 检查点提示 —— 模型据此做**真实判断**，所以必须给判据而不只是数字。
+ *
+ * 两句话是刻意写的，它们对应两个方向的偏误：
+ *   「a task that genuinely needs the budget should spend it」—— 防「不敢花」
+ *     （真实长任务被自己吓停，用户又得来一句「继续」，正是本次要消灭的现象）
+ *   「do not continue merely because you already started」—— 防沉没成本偏误
+ *     （模型已经投入了会倾向继续，哪怕剩余工作已经没价值）
  */
-function tokenBudgetNotice(billable: number, cap: number, nominal: number, extensions: number): string {
-  return `[BUDGET] Token budget reached: ${Math.round(billable)} billable of ${Math.round(cap)} `
-    + `(${nominal} nominal input, cache-adjusted). Continuation #${extensions} granted.\n`
-    + `Same rule as round budget — decide by your next action:\n`
-    + `- Task finished, or the remaining work is not worth the cost → reply with a final text answer and NO tool calls.\n`
-    + `- Work genuinely needs more → just make the next tool call.\n`
-    + `If you continue, do not re-read files you already read and do not redo finished steps — that is what made the bill grow.`;
+function budgetCheckNotice(dims: GuardView[]): string {
+  const line = (g: GuardView) => {
+    const pct = g.cap > 0 ? Math.round((g.used / g.cap) * 100) : 0;
+    return `- ${g.label}: ${g.fmt(g.used)} / ${g.fmt(g.cap)} (${pct}%, hard ceiling ${g.fmt(g.ceiling)})`;
+  };
+  const attempt = Math.max(...dims.map(d => d.ext));
+  const escalate = attempt > 1
+    ? `\nYou have already extended ${attempt - 1} time(s) on this dimension. If you extend again, state in one `
+      + `line what the remaining work is and why it cannot be deferred to a later turn.\n`
+    : '';
+  return `[BUDGET CHECK] Soft checkpoint — the current work has consumed its default budget.\n`
+    + `Current spend:\n${dims.map(line).join('\n')}\n`
+    + `Continuation granted for: ${dims.map(d => d.label).join(', ')} `
+    + `(${dims.map(d => `${d.ext}/${d.maxExt}`).join(', ')} used).\n`
+    + `You decide whether further spending is justified. Judge honestly:\n`
+    + `- Concrete remaining work you can finish? → make the next tool call, and state in one line what is left.\n`
+    + `- Goal reached, or you are retrying things that already failed? → reply with final text and NO tool calls.\n`
+    + `A task that genuinely needs this budget should spend it — do not stop merely because a number got large.\n`
+    + `But do not continue merely because you already started.`
+    + escalate;
+}
+
+/** 70% 预警：只提醒，不动额度，不要求表态 */
+function budgetHeadUpNotice(dims: GuardView[]): string {
+  const items = dims.map(g => `${g.label} ${g.fmt(g.used)}/${g.fmt(g.cap)}`).join(', ');
+  return `[BUDGET HEADS-UP] Approaching the soft budget: ${items}.\n`
+    + `No action required yet — you will be asked to judge at 100%. Use the remaining margin deliberately: `
+    + `if the task is nearly done, finish it; if it is much larger than expected, narrow the scope now `
+    + `rather than spending the rest on the same approach.`;
 }
 
 function noProgressNotice(streak: number, calls: Array<{ name: string }>): string {
@@ -185,35 +225,6 @@ function noProgressNotice(streak: number, calls: Array<{ name: string }>): strin
   return `[NO PROGRESS] The last ${streak} rounds made the identical tool call(s) with identical results: ${names}.\n`
     + `Repeating this will not change the outcome. Change your approach (different tool, different arguments, `
     + `narrower scope), or stop and report what is blocking you.`;
-}
-
-/**
- * 撞时间护栏时的归因文案。**必须回答「时间去哪了」**——
- * 否则事后只能翻上百条消息反推（20261124 那次 2742s/27 轮就是这么查的）。
- *
- * 关键区分：`llmMs` 是真花钱的模型时间，`toolMs` 是纯等待。
- * 两者写在同一个 reason 里，读者一眼就能判断这次是真烧了钱还是在等 IO。
- */
-function formatBudgetReason(
-  kind: 'llm-time' | 'total-time',
-  d: {
-    llmMs: number; toolMs: number; elapsedMs: number; budgetMs: number; rounds: number;
-    slowest: Array<{ name: string; ms: number }>;
-  },
-): string {
-  // 小于 10s 保留一位小数：真实预算都是分钟级，但测试与短预算下「0s > 0s」会让人看不懂
-  const s = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
-  const head = kind === 'llm-time'
-    ? `llm-time budget exceeded (${s(d.llmMs)} of model time > ${s(d.budgetMs)} budget)`
-    : `total wall-clock budget exceeded (${s(d.elapsedMs)} elapsed > ${s(d.budgetMs)} budget)`;
-  const breakdown = `${d.rounds} rounds | ${s(d.llmMs)} in model calls, ${s(d.toolMs)} waiting in tools`;
-  const slow = d.slowest.length > 0
-    ? ` | slowest: ${d.slowest.map(t => `${t.name} ${s(t.ms)}`).join(', ')}`
-    : '';
-  const hint = kind === 'llm-time'
-    ? ' Model time is real spend — stop retrying the same failure and shrink the context.'
-    : ' Wall time included tool waiting — run long commands with run_in_background and poll briefly.';
-  return `${head} — ${breakdown}${slow}.${hint}`;
 }
 
 interface ToolExecResult {
@@ -401,8 +412,11 @@ export async function agentLoop(
   let totalToolCount = 0;
 
   // ---- 预算与护栏 ----
+  // 轮数续期次数（其余三道各有自己的 maxXxxExtensions）
   const maxExtensions = params.maxExtensions ?? 3;
-  const hardRounds = params.hardRounds ?? maxRounds * (1 + maxExtensions);
+  // hardRounds 只作为「显式覆盖硬顶」的入口保留：传入时覆盖 base×(1+maxExt)。
+  // 现在硬顶由 guards 的 ceilingOf() 统一算，这里只在显式传入时生效。
+  const hardRoundsOverride = params.hardRounds;
   // 三道互不重叠的度量，各自拦一类问题：
   //   llmMsBudget  → 模型真在生成（花钱）       —— 工具等待不计入
   //   tokenBudget  → 真·成本（可计费 token，命中缓存部分折算）
@@ -433,13 +447,88 @@ export async function agentLoop(
     + cachedInputTokens * tokenCacheRatio;
 
   const startedAt = Date.now();
-  let softCap = maxRounds;   // 当前这一 grant 的轮数上限
-  let extensions = 0;
-  // token 续期：与轮数续期**完全独立**的计数器与上限。
-  // 共用计数器会让「轮数续期一次」顺带放宽 token 额度，两个护栏互相污染。
-  let tokenExtensions = 0;
-  let tokenCap = tokenBudget;
   let round = 0;             // 全局轮序号
+
+  // ---- 四道预算检查点（统一账本）----  //
+  // 设计前提：护栏要判断的是「这钱该不该花」，而**只有模型知道还剩多少活**。
+  // `round` / `elapsedMs` / `billableTokens` 对「原地打转」与「真实长任务」的读数完全相同，
+  // 所以它们不能独立做决定 —— 只能负责「到点了，去问模型」。
+  //
+  // 每个维度三段行为：
+  //   70%  → [BUDGET HEADS-UP]  提前告知，让模型有机会压缩范围（不改额度）
+  //   100% → [BUDGET CHECK]     续期 step×base，模型下一轮用「调工具/只出文字」表态
+  //   硬顶 → blocked            无条件，与模型说什么无关（防自我说服）
+  //
+  // cap     = base × (1 + ext × step)        ← 当前这一档的额度
+  // ceiling = base × (1 + maxExt × step)     ← 绝对硬顶，ext 用尽后的位置
+  type BudgetDim = 'rounds' | 'llm-time' | 'total-time' | 'token';
+  interface BudgetGuard {
+    dim: BudgetDim;
+    label: string;
+    base: number;
+    step: number;
+    maxExt: number;
+    ext: number;
+    /** 70% 预警是否已发（续期后重置，让新一档也有预警） */
+    warned: boolean;
+    used: () => number;
+    fmt: (v: number) => string;
+  }
+  /** 维度 → LoopResult.blockedKind（'rounds' 对外叫 'max-rounds'，沿用既有取值） */
+  const kindOf = (d: BudgetDim): NonNullable<LoopResult['blockedKind']> =>
+    d === 'rounds' ? 'max-rounds' : d;
+  const countFmt = (v: number) => `${Math.round(v)}`;
+  const msFmt = (v: number) => v < 60_000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v / 60_000)}min`;
+  const guards: BudgetGuard[] = [];
+  // 轮次（「论述」= 它还能行动/论证多少次）
+  if (maxRounds > 0) {
+    // 显式传 hardRounds 时反推 maxExt，使 ceiling 恰好等于它 —— 保持既有 API 语义
+    const maxExt = hardRoundsOverride !== undefined
+      ? Math.max(0, Math.ceil(hardRoundsOverride / maxRounds) - 1)
+      : maxExtensions;
+    guards.push({
+      dim: 'rounds', label: 'rounds', base: maxRounds, step: 1, maxExt,
+      ext: 0, warned: false, used: () => round, fmt: countFmt,
+    });
+  }
+  // token（可计费）
+  if (tokenBudget > 0) guards.push({
+    dim: 'token', label: 'token (billable)', base: tokenBudget, step: 1, maxExt: maxTokenExtensions,
+    ext: 0, warned: false, used: billableTokens, fmt: v => v >= 1000 ? `${(v / 1000).toFixed(1)}k` : countFmt(v),
+  });
+  // 模型时间（纯生成，不含工具等待）
+  if (llmMsBudget > 0) guards.push({
+    dim: 'llm-time', label: 'model time', base: llmMsBudget, step: 1, maxExt: params.maxLlmMsExtensions ?? 1,
+    ext: 0, warned: false, used: () => llmMs, fmt: msFmt,
+  });
+  // 绝对墙钟（含等待，只防过夜空转）
+  if (totalMsBudget > 0) guards.push({
+    dim: 'total-time', label: 'wall clock', base: totalMsBudget, step: 1, maxExt: params.maxTotalMsExtensions ?? 1,
+    ext: 0, warned: false, used: () => Date.now() - startedAt, fmt: msFmt,
+  });
+  const capOf = (g: BudgetGuard) => g.base * (1 + g.ext * g.step);
+  const ceilingOf = (g: BudgetGuard) => g.base * (1 + g.maxExt * g.step);
+  /**
+   * 撞硬顶的归因文案。**两条出口共用**：轮间检查点、以及墙钟定时器中途掐断工具。
+   * 改前这两处各写一套（一处 `budget ceiling reached`、一处 `total wall-clock budget exceeded`），
+   * 于是同一个事件在日志里长得完全不一样，查起来要认两套字符串。
+   */
+  const describeGuard = (g: BudgetGuard): string => {
+    const head = `${g.dim} ${g.fmt(g.used())} > ceiling ${g.fmt(ceilingOf(g))} (${g.ext} extension(s))`;
+    if (g.dim !== 'token') return head;
+    const pct = inputTokens > 0 ? Math.round((cachedInputTokens / inputTokens) * 100) : 0;
+    return `${head} [billable ${Math.round(g.used())}, nominal ${inputTokens}, `
+      + `cache hit ${pct}%, ratio ${tokenCacheRatio}]`;
+  };
+  const ceilingReason = (gs: BudgetGuard[]): string =>
+    `budget ceiling reached — ${gs.map(describeGuard).join('; ')}`
+    + ` | ${round} rounds | ${msFmt(llmMs)} in model calls, ${msFmt(toolMs)} waiting in tools`
+    // 时间维度额外带最慢工具：不写的话「45min 花在哪」永远得翻上百条消息反推
+    + (gs.some(g => g.dim === 'llm-time' || g.dim === 'total-time')
+      ? ` | slowest: ${slowest.length > 0 ? slowest.map(t => `${t.name} ${msFmt(t.ms)}`).join(', ') : 'n/a'}`
+      : '');
+  /** 四道总续期次数（`extensions` 保留为「轮次续期」的旧语义，不破坏既有消费方） */
+  const totalBudgetExtensions = () => guards.reduce((a, g) => a + g.ext, 0);
   let prevFp = '';
   let streak = 0;            // 连续相同指纹的轮数
   /** 累计模型耗时（进预算） */
@@ -449,15 +538,25 @@ export async function agentLoop(
   /** 单次 ≥60s 的工具调用，最多留最慢 3 个 */
   const slowest: Array<{ name: string; ms: number }> = [];
 
-  // ---- 绝对天花板：到点主动中断正在跑的工具 ----
+  // ---- 绝对天花板：到硬顶主动中断正在跑的工具 ----
   // 只在轮间检查是不够的：最后一轮里启动的命令可以再跑满 600s，
   // 那 42s 的溢出（2742-2700）就是这么来的。用 signal 把溢出压到一次 LLM 调用内。
+  //
+  // ★ 计时点在**硬顶**而不是 base。改前直接按 base（4h）武装定时器，等于墙钟根本
+  //   没有「问模型」的机会 —— 时间一到就 abort，检查点形同虚设。现在 base 只触发
+  //   [BUDGET CHECK]，定时器按 ceilingOf() 武装，并在每次续期后重新校准。
   const budgetCtrl = new AbortController();
-  const budgetTimer = totalMsBudget > 0
-    ? setTimeout(() => budgetCtrl.abort(), totalMsBudget)
-    : undefined;
-  // 不因这个定时器吊住进程（CLI 退出时不该等 4 小时）
-  budgetTimer?.unref?.();
+  const wallGuard = guards.find(g => g.dim === 'total-time');
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const armWallTimer = () => {
+    if (budgetTimer) clearTimeout(budgetTimer);
+    if (!wallGuard) return;
+    const remain = ceilingOf(wallGuard) - (Date.now() - startedAt);
+    budgetTimer = setTimeout(() => budgetCtrl.abort(), Math.max(0, remain));
+    // 不因这个定时器吊住进程（CLI 退出时不该等 8 小时）
+    budgetTimer?.unref?.();
+  };
+  armWallTimer();
   // 只中断工具，不中断 LLM：LLM 有自己的 120s/600s 上限，且中断它会变成 killed（不落盘不压缩）
   const toolSignal = abortSignal
     ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([abortSignal, budgetCtrl.signal]) : abortSignal)
@@ -469,7 +568,12 @@ export async function agentLoop(
   const done = (status: LoopResult['status'], text: string, extra?: Partial<LoopResult>): LoopResult => {
     if (budgetTimer) clearTimeout(budgetTimer);
     return {
-      status, text, roundCount: round + 1, extensions, tokenExtensions,
+      status, text, roundCount: round + 1,
+      // extensions 保持「轮次续期次数」的旧语义（既有消费方在用）；
+      // budgetExtensions 是四道之和，新增字段不覆盖旧含义。
+      extensions: guards.find(g => g.dim === 'rounds')?.ext ?? 0,
+      tokenExtensions: guards.find(g => g.dim === 'token')?.ext ?? 0,
+      budgetExtensions: totalBudgetExtensions(),
       // inputTokens 保持「名义全额」语义（改前就是这样，UI / tokenMarkers / 老记录都依赖它）
       inputTokens, outputTokens,
       cachedInputTokens,
@@ -484,71 +588,72 @@ export async function agentLoop(
       onComplete?.('(interrupted)');
       return done('killed', INTERRUPTED_TEXT);
     }
-    // ---- 绝对上限 ----
-    if (round >= hardRounds) {
-      return done('max_rounds', `(round budget exhausted: ${round} rounds, ${extensions} extension(s))`,
-        { roundCount: round, blockedKind: 'max-rounds' });
-    }
-    // ---- 成本护栏 1：模型时间（真花钱的部分）----
-    if (llmMsBudget > 0 && llmMs > llmMsBudget) {
-      const reason = formatBudgetReason('llm-time', {
-        llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: llmMsBudget, rounds: round, slowest,
-      });
-      onComplete?.('(blocked)');
-      return done('blocked', `(blocked: ${reason})`,
-        { blockedReason: reason, blockedKind: 'llm-time', roundCount: round });
-    }
-    // ---- 成本护栏 2：token（唯一能精确计费的度量）----
-    //
-    // ★ 判据是 **billable**，不是裸的 input+output。改前数全额，等于把「同一段前缀
-    //   被重发 N 次」按 N 次全价计费，而 provider 对命中缓存的部分只收约 1/10。
-    //   后果：护栏提前数倍刹车，且撞线频率与任务难度脱钩（实测 2026-11-27 同一会话
-    //   43/32/61 轮三次撞线，稳定卡在 3M 名义值上）。
-    if (tokenBudget > 0 && billableTokens() > tokenCap) {
-      if (tokenExtensions < maxTokenExtensions) {
-        // 软续期：与轮数续期同一套哲学 —— 把「还要不要继续」交给模型下一轮的行动来回答。
-        tokenExtensions++;
-        tokenCap = tokenBudget * (1 + tokenExtensions);
-        const note = tokenBudgetNotice(billableTokens(), tokenCap, inputTokens, tokenExtensions);
-        messages.push({ role: 'user', content: note });
-        // silent（子 agent）下不向主屏 emit —— 沿用轮数续期的既有约定
-        if (!silent) engine.emit({ type: 'notice', kind: 'budget', text: note });
-        // 不 return：本轮继续跑
-      } else {
-        const pct = inputTokens > 0 ? Math.round((cachedInputTokens / inputTokens) * 100) : 0;
-        const reason = `token budget exceeded (billable ${Math.round(billableTokens())} > ${tokenCap}`
-          + `, nominal ${inputTokens}, cache hit ${pct}%, ratio ${tokenCacheRatio}`
-          + `, after ${round} rounds, ${tokenExtensions} token extension(s))`;
-        onComplete?.('(blocked)');
-        return done('blocked', `(blocked: ${reason})`,
-          { blockedReason: reason, blockedKind: 'token', roundCount: round });
-      }
-    }
-    // ---- 成本护栏 3：绝对墙钟（含工具等待，只防过夜空转）----
-    // 用 signal 而非纯时间戳：定时器可能已经在中途掐断过一个工具，
-    // 此后的所有轮次都应立刻收工，而不是继续开新轮。
-    if (totalMsBudget > 0 && (budgetCtrl.signal.aborted || Date.now() - startedAt > totalMsBudget)) {
-      const reason = formatBudgetReason('total-time', {
-        llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: totalMsBudget, rounds: round, slowest,
-      });
-      onComplete?.('(blocked)');
-      return done('blocked', `(blocked: ${reason})`,
-        { blockedReason: reason, blockedKind: 'total-time', roundCount: round });
-    }
 
-    // ---- 软预算续期：不问模型「要不要继续」，而是把决定权交给它下一轮的行动 ----
-    // 调工具 = 选择继续；只出文字（end_turn）= 选择收尾。零额外 API 调用。
-    if (round >= softCap) {
-      if (extensions >= maxExtensions) {
-        return done('max_rounds', `(max iterations: ${round} rounds, ${extensions} extension(s) used)`,
-          { roundCount: round, blockedKind: 'max-rounds' });
+    // ---- 预算检查点：四道统一评估，一次决定 ----
+    //
+    // 三种结局，优先级从高到低：
+    //   ① 有维度用尽续期 → 硬顶 blocked（无条件；模型说什么都不改变这一条）
+    //   ② 有维度到点且还能续 → 全部续期 + **一条**合并提示，交模型下一轮表态
+    //   ③ 有维度刚跨 70% → 一条 heads-up（只提醒，不改额度）
+    //
+    // 为什么合并成一条：分开弹的话，续了轮次立刻撞 token，白跑一轮检查；
+    // 而且模型要连收几条才能拼出全部处境。
+    {
+      const tripped: BudgetGuard[] = [];
+      const exhausted: BudgetGuard[] = [];
+      const heads: BudgetGuard[] = [];
+      for (const g of guards) {
+        const cap = capOf(g), used = g.used();
+        if (used < cap) {
+          if (!g.warned && used >= cap * BUDGET_WARN_RATIO) { g.warned = true; heads.push(g); }
+          continue;
+        }
+        (g.ext < g.maxExt ? tripped : exhausted).push(g);
       }
-      const left = maxExtensions - extensions;
-      const note = budgetNotice(round, maxRounds, hardRounds, left);
-      messages.push({ role: 'user', content: note });
-      if (!silent) engine.emit({ type: 'notice', kind: 'budget', text: note });
-      softCap = round + maxRounds;
-      extensions++;
+
+      if (exhausted.length > 0) {
+        // 硬顶：故意**不问模型**。模型有沉没成本偏误（已经投入了就倾向继续），
+        // 到硬顶还在问它「要不要继续」，等于让它自己给自己续命。
+        //
+        // 归因信息必须留在 reason 里：撞线后翻日志的人需要知道「哪一维、花了多少、
+        // 命中了多少」。token 维度额外带 nominal / cache hit / ratio —— 没有这三个数，
+        // 「3M 又撞了」和「账单怎么算的」永远对不上（2026-11-27 就是这么查了半天）。
+        const detail = exhausted.map(describeGuard).join('; ');
+        const kind = kindOf(exhausted[0].dim);
+        const reason = ceilingReason(exhausted);
+        onComplete?.('(blocked)');
+        // 轮数用尽保留既有的 max_rounds 状态（`session_loop` 与老记录都按它分流），
+        // 其余三维才是 blocked。语义比「全部塞进 blocked 再靠 kind 区分」更省事，也更向后兼容。
+        const status: LoopResult['status'] = exhausted.some(g => g.dim === 'rounds') ? 'max_rounds' : 'blocked';
+        return done(status, `(${status === 'max_rounds' ? 'max_rounds' : 'blocked'}: ${reason})`, {
+          blockedReason: reason,
+          blockedKind: kind,
+          roundCount: round,
+        });
+      }
+
+      if (tripped.length > 0) {
+        const views: GuardView[] = tripped.map(g => ({
+          label: g.label, used: g.used(), cap: capOf(g), ceiling: ceilingOf(g),
+          ext: g.ext + 1, maxExt: g.maxExt, fmt: g.fmt,
+        }));
+        // 先续期再出文案：文案里的 ext 是「续期后的第几档」，与 cap 一致
+        for (const g of tripped) { g.ext++; g.warned = false; }
+        // 墙钟续期后必须重新武装定时器，否则它还停在旧的硬顶时刻
+        if (tripped.some(g => g.dim === 'total-time')) armWallTimer();
+        const note = budgetCheckNotice(views);
+        messages.push({ role: 'user', content: note });
+        // silent（子 agent）下不向主屏 emit —— 沿用既有约定
+        if (!silent) engine.emit({ type: 'notice', kind: 'budget', text: note });
+        // 不 return：本轮继续跑，由模型下一轮的行动决定去留
+      } else if (heads.length > 0) {
+        const note = budgetHeadUpNotice(heads.map(g => ({
+          label: g.label, used: g.used(), cap: capOf(g), ceiling: ceilingOf(g),
+          ext: g.ext, maxExt: g.maxExt, fmt: g.fmt,
+        })));
+        messages.push({ role: 'user', content: note });
+        if (!silent) engine.emit({ type: 'notice', kind: 'budget', text: note });
+      }
     }
 
     // ---- 每轮前置检查（注入外部信号） ----
@@ -678,9 +783,9 @@ export async function agentLoop(
       // 后者才该走 killed（消息流不完整，不压缩）。混为一谈会让「装 VM 装到 4 小时」这类
       // 任务被当成「用户中止」，白白丢掉压缩与交代。
       if (budgetAborted()) {
-        const reason = formatBudgetReason('total-time', {
-          llmMs, toolMs, elapsedMs: Date.now() - startedAt, budgetMs: totalMsBudget, rounds: round, slowest,
-        });
+        // 走到这里 = 墙钟定时器在硬顶掐断了正在跑的工具（base 时刻只发 CHECK，不 abort）。
+        // 与轮间检查点共用同一套归因文案，避免同一个事件在日志里出现两种长相。
+        const reason = wallGuard ? ceilingReason([wallGuard]) : 'wall-clock ceiling reached';
         onComplete?.('(blocked)');
         return done('blocked', `(blocked: ${reason})`, { blockedReason: reason, blockedKind: 'total-time' });
       }

@@ -58,7 +58,23 @@ function run(engine, opts) {
   return agentLoop(engine, { messages: [{ role: 'user', content: 'go' }], silent: true, ...opts });
 }
 
-/** 最后一轮请求体里注入了多少条以 prefix 开头的消息（= 真正注入过的次数） */
+/**
+ * 给 engine 的 chat 套一层记录器。
+ * 用于「替换过 chat 的 engine」（如 makeSlowChatEngine）—— 它们会绕过 makeEngine 的 seen，
+ * 直接用 engine.seen 会取到空数组，断言于是恒真/恒假而不自知。
+ */
+function spyChat(engine) {
+  const requests = [];
+  const orig = engine.llm.chat.bind(engine.llm);
+  engine.llm.chat = async (messages, ...rest) => {
+    requests.push(JSON.parse(JSON.stringify(messages)));
+    return orig(messages, ...rest);
+  };
+  engine.requests = requests;
+  return engine;
+}
+
+/** 最后一次请求体里注入了多少条以 prefix 开头的消息（= 真正注入过的次数） */
 function injected(engine, prefix) {
   const last = engine.seen[engine.seen.length - 1] || [];
   return last.filter(m => typeof m.content === 'string' && m.content.startsWith(prefix));
@@ -73,13 +89,18 @@ console.log('\n=== 软预算续期 ===\n');
   assert('续满后状态为 max_rounds', res.status === 'max_rounds');
   assert(`总轮数 = 3 * (1 + 2) = 9，实际 ${res.roundCount}`, res.roundCount === 9);
   assert(`extensions = 2，实际 ${res.extensions}`, res.extensions === 2);
-  const budgetMsgs = injected(engine, '[BUDGET]');
-  assert(`注入了 2 条 [BUDGET] 检查点，实际 ${budgetMsgs.length}`, budgetMsgs.length === 2);
-  assert('[BUDGET] 要求模型自行判断收尾或继续',
-    budgetMsgs[0].content.includes('reply with a final text answer and NO tool calls'));
-  assert('[BUDGET] 提示续期次数与硬上限',
-    budgetMsgs[0].content.includes('hard stop at 9 rounds') && budgetMsgs[0].content.includes('2 continuation(s) left'));
-  assert('[BUDGET] 第二次检查点剩 1 次续期', budgetMsgs[1].content.includes('1 continuation(s) left'));
+  const budgetMsgs = injected(engine, '[BUDGET CHECK]');
+  assert(`注入了 2 条 [BUDGET CHECK] 检查点，实际 ${budgetMsgs.length}`, budgetMsgs.length === 2);
+  assert('[BUDGET CHECK] 要求模型自行判断收尾或继续',
+    budgetMsgs[0].content.includes('reply with final text and NO tool calls'));
+  assert('[BUDGET CHECK] 给出已用/额度/硬顶三个数',
+    budgetMsgs[0].content.includes('hard ceiling 9'));
+  assert('[BUDGET CHECK] 明确「真需要就花」而非一味劝停',
+    budgetMsgs[0].content.includes('should spend it'));
+  assert('[BUDGET CHECK] 明确防沉没成本偏误',
+    budgetMsgs[0].content.includes('do not continue merely because you already started'));
+  assert('[BUDGET CHECK] 第二次检查点要求说明剩余工作',
+    budgetMsgs[1].content.includes('state in one line what the remaining work is'));
 }
 
 // 撞 maxRounds 后模型自己收尾 → success
@@ -158,9 +179,11 @@ function makeSlowChatEngine(delayMs, rounds = 100) {
 // 模型自己在烧时间 → 拦
 {
   const engine = makeSlowChatEngine(60);
-  const res = await run(engine, { maxRounds: 100, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99 });
+  // ★ maxLlmMsExtensions: 0 显式钉住「不续期」——默认 1 会让它续到 2×base 才停，
+  //   那样这条断言就测不到「撞线即拦」这个旧行为。续期行为由专门的用例覆盖。
+  const res = await run(engine, { maxRounds: 100, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99, maxLlmMsExtensions: 0 });
   assert('模型时间超预算 → blocked', res.status === 'blocked');
-  assert(`blockedReason 提到 llm-time，实际: ${res.blockedReason}`, /llm-time budget exceeded/.test(res.blockedReason || ''));
+  assert(`blockedReason 提到 llm-time，实际: ${res.blockedReason}`, /llm-time .*> ceiling/.test(res.blockedReason || ''));
 }
 
 // 绝对墙钟天花板 → 拦（含工具等待）
@@ -170,18 +193,19 @@ function makeSlowChatEngine(delayMs, rounds = 100) {
     call: async () => { await new Promise(r => setTimeout(r, 60)); return { data: 'x' }; },
     getToolUseSummary: () => 'Slow',
   });
-  const res = await run(engine, { maxRounds: 100, llmMsBudget: 0, totalMsBudget: 150, noProgressStop: 99 });
+  const res = await run(engine, { maxRounds: 100, llmMsBudget: 0, totalMsBudget: 150, noProgressStop: 99, maxTotalMsExtensions: 0 });
   assert('绝对墙钟到期 → blocked', res.status === 'blocked');
-  assert(`blockedReason 提到 total wall-clock，实际: ${res.blockedReason}`, /total wall-clock budget exceeded/.test(res.blockedReason || ''));
+  assert(`blockedReason 提到 total-time，实际: ${res.blockedReason}`, /total-time .*> ceiling/.test(res.blockedReason || ''));
 }
 
 // blockedReason 必须能回答「时间去哪了」
 {
   const engine = makeSlowChatEngine(60);
-  const res = await run(engine, { maxRounds: 100, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99 });
+  const res = await run(engine, { maxRounds: 100, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99, maxLlmMsExtensions: 0 });
   const r = res.blockedReason || '';
   assert(`reason 含时间构成「模型 vs 工具」，实际: ${r}`, /in model calls/.test(r) && /waiting in tools/.test(r));
-  assert(`reason 含耗时与轮数，实际: ${r}`, /\d+s of model time/.test(r) && /\d+ rounds/.test(r));
+  assert(`reason 含维度名与轮数，实际: ${r}`, /llm-time/.test(r) && /\d+ rounds/.test(r));
+  assert(`reason 含最慢工具（撞线归因）`, /slowest:/.test(r));
 }
 
 // 天花板到点必须真的掐断正在跑的工具（而不是等它跑完再记账）
@@ -279,7 +303,8 @@ function makeSlowChatEngine(delayMs, rounds = 100) {
     usage: { input_tokens: 100, output_tokens: 100 },
   }), { Bash: () => 'x' });
   const res = await run(engine, { maxRounds: 100, llmMsBudget: 0, totalMsBudget: 0, tokenBudget: 500, noProgressStop: 99 });
-  assert(`默认续期 1 次 → 第 6 轮才 blocked，实际 roundCount=${res.roundCount}`, res.roundCount === 6);
+  // cap 语义是「达到即停」（>=），100/轮 → 3 轮 300、4 轮 400、5 轮 500 撞 500 的 cap → 第 5 轮
+  assert(`默认续期 1 次 → 第 5 轮才 blocked，实际 roundCount=${res.roundCount}`, res.roundCount === 5);
   assert(`tokenExtensions 应为 1，实际 ${res.tokenExtensions}`, res.tokenExtensions === 1);
 }
 
@@ -319,6 +344,99 @@ function makeSlowChatEngine(delayMs, rounds = 100) {
   assert('num("0.02") → 0.02', num('0.02') === 0.02);
   assert('num(undefined) → 默认值', num(undefined, 7) === 7);
   assert('num("") → 默认值（空串不是 0）', num('', 7) === 7);
+}
+
+console.log('\n=== 四道预算统一为「检查点 + 硬顶」 ===\n');
+
+// 核心行为：模型时间撞 base 之后**不再立刻 blocked**，而是收到 CHECK 并继续干。
+// 这条正是本次改动的目的 —— 改前 llmMsBudget 是纯硬墙，模型连一句「为什么停」都收不到。
+{
+  // 注意：makeSlowChatEngine 会替换掉 llm.chat，从而绕过 makeEngine 的 seen 记录，
+  // 所以这里自己包一层把请求体记下来（否则断言取到空数组，测试会假绿）。
+  const engine = spyChat(makeSlowChatEngine(60));
+  const res = await run(engine, {
+    maxRounds: 100, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99,
+    maxLlmMsExtensions: 1,
+  });
+  assert('模型时间撞 base 后先询问，而不是立刻 blocked', res.status === 'blocked');
+  assert(`续期到硬顶才停（2×base），实际 llmMs=${res.llmMs}`, (res.llmMs ?? 0) >= 200);
+  const checks = engine.requests.filter(req => req.some(m =>
+    typeof m.content === 'string' && m.content.startsWith('[BUDGET CHECK]')));
+  assert(`模型收到过 [BUDGET CHECK] 才继续，实际 ${checks.length}`, checks.length >= 1);
+  assert('CHECK 里点明是模型时间维度',
+    checks[0].some(m => typeof m.content === 'string' && m.content.includes('model time')));
+}
+
+// 墙钟：base 时刻只提醒不断工具（改前 setTimeout 直接按 base abort，检查点形同虚设）
+{
+  // 每轮工具 20ms、轮数上限抬到碰不到的位置 —— 这样唯一能停下来的只有墙钟维度，
+  // 否则轮数硬顶会先撞（第一版就是这么写成假绿的：它其实在测轮数）。
+  let n = 0;
+  const engine = makeEngine(() => toolTurn('Bash', {}), {
+    Bash: async () => { n++; await new Promise(r => setTimeout(r, 20)); return `v${n}`; },
+  });
+  const res = await run(engine, {
+    maxRounds: 100_000, maxExtensions: 0, llmMsBudget: 0, totalMsBudget: 400,
+    noProgressStop: 99, maxTotalMsExtensions: 1,
+  });
+  const checks = engine.seen.flat().filter(m =>
+    typeof m.content === 'string' && m.content.startsWith('[BUDGET CHECK]'));
+  assert(`墙钟 base(400ms) 时刻发了 CHECK 而不是直接掐断，实际 ${checks.length} 条`, checks.length >= 1);
+  assert(`CHECK 点明 wall clock 维度`, checks.some(m => m.content.includes('wall clock')));
+  assert(`墙钟硬顶(800ms)才停，实际跑了 ${res.roundCount} 轮 / ${res.status}`, res.status === 'blocked');
+  assert(`blockedKind 为 total-time，实际 ${res.blockedKind}`, res.blockedKind === 'total-time');
+  assert(`确实续了期，budgetExtensions=${res.budgetExtensions}`, (res.budgetExtensions ?? 0) >= 1);
+}
+
+// 硬顶不问模型：maxLlmMsExtensions=0 时撞线即停，且不给模型开口的机会
+{
+  const engine = spyChat(makeSlowChatEngine(60));
+  const res = await run(engine, {
+    maxRounds: 100, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99, maxLlmMsExtensions: 0,
+  });
+  assert('maxLlmMsExtensions=0 → 撞 base 即 blocked', res.status === 'blocked');
+  const checks = engine.requests.filter(req => req.some(m =>
+    typeof m.content === 'string' && m.content.startsWith('[BUDGET CHECK]')));
+  assert(`硬顶路径不注入 CHECK（防止模型自我续命），实际 ${checks.length} 条`, checks.length === 0);
+  assert(`blockedKind 为 llm-time，实际 ${res.blockedKind}`, res.blockedKind === 'llm-time');
+}
+
+// 多维度同时撞线 → 合并成一条提示，而不是刷屏
+{
+  const engine = spyChat(makeSlowChatEngine(60));
+  const res = await run(engine, {
+    maxRounds: 3, maxExtensions: 0, llmMsBudget: 100, totalMsBudget: 0, noProgressStop: 99,
+    maxLlmMsExtensions: 1,
+  });
+  assert('轮数硬顶优先（maxExtensions=0 时 3 轮即停）', res.status === 'max_rounds' || res.status === 'blocked');
+  // 同一轮请求里若同时撞两个维度，只应出现一条 CHECK（合并），不刷屏
+  const counts = engine.requests.map(req => req.filter(m =>
+    typeof m.content === 'string' && m.content.startsWith('[BUDGET CHECK]')).length);
+  assert(`多条 CHECK 只在跨轮时累加（每次最多新增 1 条），实际 ${JSON.stringify(counts)}`,
+    counts.every((n, i) => i === 0 || n - counts[i - 1] <= 1));
+}
+
+// 70% 预警只发一次，且不改额度、不要求表态
+{
+  const engine = makeEngine((n) => toolTurn('Bash', { seq: n }), { Bash: (i) => `o${i.seq}` });
+  const res = await run(engine, {
+    maxRounds: 10, maxExtensions: 0, llmMsBudget: 0, totalMsBudget: 0, noProgressStop: 99,
+  });
+  const msgs = engine.seen[engine.seen.length - 1] || [];
+  const heads = msgs.filter(m => typeof m.content === 'string' && m.content.startsWith('[BUDGET HEADS-UP]'));
+  assert(`70% 预警只发一次（约第 7 轮），实际 ${heads.length} 条`, heads.length === 1);
+  assert('预警明确「无需行动」', heads[0].content.includes('No action required yet'));
+  assert(`预警不消耗续期次数，extensions=${res.extensions}`, res.extensions === 0);
+}
+
+// 反向验证：把 base 调大必须真能多跑（证明 base 真的在起作用）
+{
+  const mk = () => makeEngine((n) => toolTurn('Bash', { seq: n }), { Bash: (i) => `o${i.seq}` });
+  const e1 = mk(), e2 = mk();
+  const small = await run(e1, { maxRounds: 5, maxExtensions: 0, llmMsBudget: 0, totalMsBudget: 0, noProgressStop: 99 });
+  const big = await run(e2, { maxRounds: 20, maxExtensions: 0, llmMsBudget: 0, totalMsBudget: 0, noProgressStop: 99 });
+  assert(`base 5 轮跑 ${small.roundCount}，base 20 轮跑 ${big.roundCount} —— 后者必须更长`,
+    big.roundCount > small.roundCount);
 }
 
 console.log('\n=== 既有信号不被破坏 ===\n');

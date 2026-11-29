@@ -4,6 +4,14 @@
 
 修复：
 
+- **预算护栏「到点即杀」→「到点先问模型」** —— 四道护栏改前是三种不一致的处理：轮次和 token 有软续期（会问模型），而 `llmMsBudget`(45min) 和 `totalMsBudget`(4h) 是**纯硬墙**，时间一到直接 `return done('blocked')`，模型连一句「为什么停」都收不到。实测误杀：2026-11-24 的 `2742s/27 轮` 里约 40 分钟是 QEMU 装 Alpine 的物理等待，模型生成只有几分钟 —— 一分钱没浪费，任务纯粹是「慢」。
+  - **更隐蔽的一处**：墙钟的 `setTimeout(() => budgetCtrl.abort(), totalMsBudget)` 是在 **base 时刻**武装的，时间一到就 abort 正在跑的工具 —— 等于墙钟**根本没有「问模型」的机会**，检查点形同虚设。改后定时器按 `ceilingOf()`（硬顶）武装，并在每次续期后重新校准。
+  - 改：四道预算统一为 `BudgetGuard` 账本 `{ dim, base, step, maxExt, ext, used, fmt }`，撞 `capOf()` 注入 `[BUDGET CHECK]` 让模型自己判断值不值得花（下一轮调工具=继续，只出文字=收尾），撞 `ceilingOf()` 才停。
+  - **硬顶刻意不问模型**：模型对已投入的成本天然有沉没偏误，让它给自己的续期投票是不可靠的。反向验证时把 `ceilingOf()` 临时改成 `Infinity`，测试直接跑到进程 OOM —— 硬顶是终止性的保证，不是可以被说服的谈判对象。
+  - CHECK 文案刻意双向对冲两个偏误：`should spend it`（防「不敢花」，把正常该做的事做残）vs `do not continue merely because you already started`（防沉没成本）。
+  - 硬顶：轮次 **200**（25×8）/ token **12M**（3M×4）/ 模型时间 **90min**（45×2）/ 墙钟 **8h**（4×2）。轮次从 100 提到 200 —— token 12M ≈ 340 轮，若轮数硬顶先到就只是换了个墙。
+  - 归因文案两条出口合并（轮间检查点与原墙钟 abort 各写一套，同一事件在日志里两种长相），`formatBudgetReason()` 26 行随之成为死代码并删除。
+  - `test-loop-budget.mjs` 27 → **116 断言**。反向验证：`ceilingOf→Infinity` 使 **6 条变红**（含核心反例「慢工具+快模型 → 不 blocked」）。
 - **token 预算数的是「发了多少字」，不是「花了多少钱」** —— 同一会话在一天内**五次**撞线：`3083533@43轮`、`3091959@32轮`、`3033620@61轮`、`3084353@25轮`、`3097119@24轮`。全部稳定卡在 3,000,000 上下，均值 3,069,704，与任务难度完全无关（第 61 轮被拦时正在正常写文档，无任何失控迹象）。
   - 根因：会话每轮都重发全量历史，同一段前缀被计费 N 次；而 DeepSeek 对命中缓存前缀的部分只收约 1/10。`openai.ts` 只取 `usage.prompt_tokens` **全额**，`query_loop.ts` 直接拿 `input+output` 比预算 → 护栏按名义值提前数倍刹车。实测每轮名义 71.7k→96.6k，`3M ÷ 96.6k ≈ 31 轮` → **任何 30–40 轮的任务必然撞墙**。
   - 改：`usage` 扩为 `TokenUsage{ input, output, cached_input_tokens? }`，判据改为**可计费** `billable = output + (input − cached) + cached × ratio`（`DEFAULT_TOKEN_CACHE_RATIO = 0.1`，保守取值，DeepSeek 真值约 0.02）。`inputTokens` **保持名义语义不变**（UI / `tokenMarkers` / 老记录都依赖它），只新增 `cachedInputTokens` / `billableTokens` 两个真正新的字段。

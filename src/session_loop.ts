@@ -79,6 +79,16 @@ function checkpointNotice(r: LoopResult, running: Array<{ id: string; subject: s
     parts.push('token 预算按「本次运行」重置，所以直接说「继续」就能接着做，不必重开会话。'
       + '想少花钱：别重复读已经读过的文件、别重做已完成的步骤，并把大输出改成 run_in_background + 短轮询。');
   }
+  // 四道预算现在都是「到点先问模型，撞硬顶才停」。所以走到这里 = 硬顶真的到了，
+  // 不是「系统替你判断不值得」，而是「系统不允许它再多了」。把这句话写明，
+  // 否则用户会以为任务本身有问题（改前时间维度就是这么被误读的）。
+  const ceilingKinds = ['token', 'llm-time', 'total-time'];
+  if (r.blockedKind && ceilingKinds.includes(r.blockedKind)) {
+    const ext = r.budgetExtensions ?? 0;
+    parts.push(`这是四道预算的**硬顶**（已累计续期 ${ext} 次），不是任务失败。`
+      + '硬顶刻意不问模型 —— 模型对已投入的成本天然有沉没偏误，让它给自己续命是不可靠的。'
+      + '要继续就重开会话或说「继续」（预算按本次运行重置）。');
+  }
   parts.push('继续之前先看已完成的部分：不要重做已经成功的工作，只补剩下的。如果是长命令导致的，改用 run_in_background 起任务、短轮询取结果，别再在单个 Bash 里 sleep 等待。');
   return parts.join('\n');
 }
@@ -245,25 +255,33 @@ export async function runSession(
   let loopResult = await agentLoop(engine, {
     messages: queryMessages,
     signal: runHandle.signal,
-    // 软预算：每 25 轮一次自检，模型自己决定收尾还是继续（最多续 3 次 → 上限 100 轮）。
-    // 硬护栏分三道，各管一类问题（详见 Plan/20261126-1005-wait-vs-think-budget/plan.md）：
-    //   llmMsBudget  45min —— 只累计 LLM 调用耗时（真花钱的部分）
-    //   tokenBudget  3M    —— 可计费 token（缓命中部分按 tokenCacheRatio 折算，见下）
-    //   totalMsBudget 4h   —— 绝对墙钟，含工具等待，只防过夜空转；到点连正在跑的工具一起掐
-    // 改前是一个 45min 墙钟管全部：装 VM / 下载镜像 / 大项目编译这类「时间全花在等待上」的
-    // 正常任务会被当成失控杀掉（实测 2742s/27 轮里约 40 分钟是 QEMU 装 alpine 的物理等待）。
+    // ---- 四道预算：全部是「检查点」，不是硬墙 ----
+    //
+    // 判据：护栏只能判断「数字变大了」，判断不了「这钱该不该花」——后者只有模型知道
+    // （它知道自己还剩多少活、刚才是不是在原地打转）。所以每道都在 70% 提前提醒、
+    // 100% 问模型、硬顶无条件停。见 Plan/20261128-1908-budget-model-decides/。
+    //
+    // ★ 为什么四道都要问模型，而不是只问便宜的轮次与 token：
+    //   llmMsBudget / totalMsBudget 改前是**直接 blocked**，模型连一句「为什么停」都收不到。
+    //   实测误杀：2026-11-24 的 2742s/27 轮里约 40 分钟是 QEMU 装 alpine 的物理等待，
+    //   模型生成只有几分钟 —— 一分钱没浪费，任务纯粹是「慢」。
     //
     // ★ tokenBudget 的判据口径 2026-11-27 修正过：改前数 `input+output` 全额，
     //   而每轮都重发全量历史、provider 对命中缓存的部分只收约 1/10。
-    //   结果护栏提前数倍刹车且撞线频率与任务难度脱钩（同一会话 43/32/61/25 轮四次卡在 3M）。
-    //   见 Plan/20261127-1641-token-budget-billable/。
+    //   现在按可计费口径，并可按 config/env 覆盖。
     maxRounds: 25,
-    maxExtensions: 3,
+    // 轮次：每 25 轮问一次模型，最多 7 次 → 硬顶 200 轮。
+    // 为什么不设成「刚好够用」：四道护栏里只有 token 真正对应花出去的钱，
+    // 轮数只是「别无限转」的安全网。硬顶若比 token 先到（改前 100 轮 vs token 12M≈340 轮），
+    // 就会重演「任务正常但被轮数掐住」的老问题 —— 换了个墙而已。
+    maxExtensions: 7,
     llmMsBudget: 45 * 60_000,
+    maxLlmMsExtensions: 1,     // 模型时间：45min → 90min（硬顶，纯生成时间）
     tokenBudget: budgetCfg.tokenBudget ?? 3_000_000,
     tokenCacheRatio: budgetCfg.tokenCacheRatio,
-    maxTokenExtensions: 1,
+    maxTokenExtensions: 3,     // token：3M → 6M → 9M → 12M（唯一真正对应账单的维度）
     totalMsBudget: 4 * 3600_000,
+    maxTotalMsExtensions: 1,   // 墙钟：4h → 8h（硬顶，含工具等待，只防过夜空转）
     noProgressWarn: 3,
     noProgressStop: 6,
     onTurnComplete: (_msgs, tc) => { session.toolCount += tc; },
