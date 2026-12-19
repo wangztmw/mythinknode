@@ -10,7 +10,7 @@ session_loop × query_loop（LLM × tool）
 
 `session_loop` 管一条会话的完整管线（前置检索 → 执行 → 反思 → 压缩），`query_loop` 管单轮 LLM ↔ tool 循环。二者叠加，就是 Agent 的全部骨架。
 
-**~8,100 行 TypeScript · 16 个工具 · 零运行时依赖（除 zod）· 零遥测 · 研究级可读性。**
+**~16,100 行 TypeScript · 18 个工具 · 依赖仅 zod + Ink 渲染层 · 零遥测 · 研究级可读性。**
 
 ```
 npm i -g @wangzt_mw/mythinknode
@@ -153,16 +153,17 @@ src/
 ├── nodemind/               树状经验图：Store / Navigator / Reflector
 ├── infermem/               跨书知识 DAG：chunker / extractor / resolve / link / store
 ├── traitgraph/             会话级思维-执行轨迹图：schema / store / recall / format
-└── tools/                  16 个工具
+└── tools/                  18 个工具
     ├── core/               Tool 接口 + buildTool 工厂
     ├── agent/              Agent（spawn/check/wait_any/direct/kill）
     ├── file/               Read / Write / Edit / Glob / Grep
     ├── exec/               Bash
-    ├── search/             WebSearch（Tavily）/ WebFetch
+    ├── search/             WebSearch（DeepSeek → Tavily）/ WebFetch
     ├── external/           MCP / Skill
     ├── nodemind/           Knowledge（search/read/browse）/ Remember（tag）
     ├── infermem/           Infer（构建 DAG）/ InferQuery（查询/走锥/融合）
-    └── traitgraph/         TraitGraph（plan/step/backtrack/status/read）
+    ├── traitgraph/         TraitGraph（plan/step/backtrack/status/read）
+    └── vision/             Vision（图片/公式/文档转文本）
 ```
 
 **一次 Session 的完整管线**：
